@@ -153,6 +153,17 @@ class SearchResultRanker {
         .replaceAll(RegExp(r'[^\w\u4e00-\u9fff]'), '');
   }
 
+  /// 抹掉「第一季」标记 (入参须已 [_normalize], 即无空格无标点).
+  ///
+  /// 惯例: 采集站里没有季数标注的条目就是第一季 —— 豆瓣「海贼王(真人版) 第一季」
+  ///   对应站上「海贼王 真人版」。不抹掉这三个字, 从豆瓣入口进第一季就是 0 个源
+  ///   (v2.8.23 修的就是这个)。第二季及以后**必须**保留季数, 否则两季的源会串到一起。
+  static String _stripFirstSeasonMark(String s) {
+    return s
+        .replaceAll(RegExp(r'第[1一]季'), '')
+        .replaceAll(RegExp(r'season1(?![0-9])'), '');
+  }
+
   /// 顺序子序列匹配: title 归一化后, query 字符是否按顺序出现在 title 里.
   /// v2.6.12: 从 v2.6.9 的 substring 改成 subsequence, 跟用户实测反馈对齐:
   ///   搜「你好a」能匹配:
@@ -227,9 +238,17 @@ class SearchResultRanker {
     }
 
     // 2. title 严格匹配 (归一化后)
-    final normTitle = _normalize(r.title);
-    final normQuery = _normalize(query);
-    if (normQuery.isEmpty) return true;
+    //    v2.8.23: 「第一季」标记按惯例抹掉后再比 —— 豆瓣标题是「海贼王(真人版) 第一季」,
+    //    采集站同一部剧叫「海贼王 真人版」(无季标注), 不抹季数会直接判 0 个源
+    //    (豆瓣入口点进去「收不到源」即此)。第二季及以后必须保留季数, 否则混季。
+    //    抹完若为空(标题本身就是「第一季」), 退回未抹的原文, 避免放行一切。
+    final rawTitle = _normalize(r.title);
+    final rawQuery = _normalize(query);
+    if (rawQuery.isEmpty) return true;
+    final strippedTitle = _stripFirstSeasonMark(rawTitle);
+    final strippedQuery = _stripFirstSeasonMark(rawQuery);
+    final normTitle = strippedTitle.isEmpty ? rawTitle : strippedTitle;
+    final normQuery = strippedQuery.isEmpty ? rawQuery : strippedQuery;
 
     // 2.1 完全相等
     if (normTitle == normQuery) return true;

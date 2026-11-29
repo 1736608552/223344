@@ -88,17 +88,35 @@ data class AggregatedSearchResult(
 }
 
 /**
- * 标题匹配归一化：删去全部空白字符（含半角/全角空格）后比较。
- * 使「钢铁侠」与「钢铁 侠」视为同一标题。所有标题相等判断都应走这里。
+ * 标题匹配归一化：删去全部空白字符（含半角/全角空格）与括号符号后比较。
+ * 使「钢铁侠」与「钢铁 侠」视为同一标题；
+ * 也使「海贼王(真人版)」与「海贼王 真人版」视为同一标题 ——
+ * 豆瓣标题习惯给副标题加括号，采集站习惯用空格或不加，不归一化会导致
+ * 「豆瓣能搜到、点进去 0 个源」。所有标题相等判断都应走这里。
  */
 fun normalizeTitleForMatch(title: String): String =
     title.replace(Regex("[\\s\\u3000]+"), "")
+        .replace(Regex("[()（）\\[\\]【】｛｝{}]"), "")
 
 /**
- * 两个标题删去全部空格后是否相同。
+ * 抹掉「第一季」标记。
+ *
+ * 惯例：采集站里没有季数标注的条目就是第一季（如豆瓣「海贼王(真人版) 第一季」
+ * 对应站上「海贼王 真人版」）。若不做这层等价，「第一季」三个字会直接导致 0 个源。
+ * 第二季及以后**必须**保留季数，否则会把不同季的源串到一起。
+ * 入参须是已经过 [normalizeTitleForMatch] 的字符串（无空格、无括号）。
+ */
+fun stripFirstSeasonMark(normalizedTitle: String): String =
+    normalizedTitle
+        .replace(Regex("第[1一]季"), "")
+        .replace(Regex("(?i)season1(?![0-9])"), "")
+
+/**
+ * 两个标题归一化后是否相同（「第一季」与无季标注等价，第二季起严格区分）。
  */
 fun titlesMatch(a: String, b: String): Boolean =
-    normalizeTitleForMatch(a) == normalizeTitleForMatch(b)
+    stripFirstSeasonMark(normalizeTitleForMatch(a)) ==
+        stripFirstSeasonMark(normalizeTitleForMatch(b))
 
 /**
  * 生成聚合键

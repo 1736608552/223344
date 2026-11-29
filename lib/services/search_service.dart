@@ -96,6 +96,16 @@ class SearchService {
     if (q.contains('欢迎光临龙餐馆')) {
       q = q.replaceAll('欢迎光临龙餐馆', '欢迎来龙餐馆');
     }
+    // v2.8.23: 采集站的标题几乎不带「第一季」(无季标注的条目就是第一季),
+    //   关键词里带「第一季」会让站点直接 0 命中 —— 实测「海贼王真人版第一季」
+    //   在 4 个站全部返回 0 条, 剥成「海贼王真人版」后返回 2 条。
+    //   第二季及以后保留季数, 避免两季混成一次搜索。
+    final stripped = q
+        .replaceAll(RegExp(r'第[1一]季'), '')
+        .replaceAll(RegExp(r'season\s*1(?![0-9])', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (stripped.isNotEmpty) q = stripped;
     return q;
   }
 
