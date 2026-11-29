@@ -218,15 +218,11 @@ class SearchResultRanker {
   ) {
     if (r.title.isEmpty || query.isEmpty) return true;
 
-    // 1. year 匹配 (双方都有 4 位数字年份才比, 允许 ±1 年跨年上映偏差, 缺年份或 unknown 放行)
+    // 1. year 严格匹配 (双方都有明确年份时必须相等, 缺年份或 unknown 放行, 绝不跨年混部)
     if (expectedYear.isNotEmpty && expectedYear != 'unknown') {
       final rYear = r.year;
       if (rYear.isNotEmpty && rYear != 'unknown' && rYear != expectedYear) {
-        final y1 = int.tryParse(expectedYear);
-        final y2 = int.tryParse(rYear);
-        if (y1 == null || y2 == null || (y1 - y2).abs() > 1) {
-          return false;
-        }
+        return false;
       }
     }
 

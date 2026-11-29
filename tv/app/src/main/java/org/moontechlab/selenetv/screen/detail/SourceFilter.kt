@@ -15,10 +15,7 @@ object SourceFilter {
         val b = yB.trim()
         if (a.isEmpty() || a.equals("unknown", ignoreCase = true) || a == "未知") return true
         if (b.isEmpty() || b.equals("unknown", ignoreCase = true) || b == "未知") return true
-        if (a == b) return true
-        val nA = a.toIntOrNull()
-        val nB = b.toIntOrNull()
-        return nA != null && nB != null && kotlin.math.abs(nA - nB) <= 1
+        return a == b
     }
 
     fun matchesContent(
