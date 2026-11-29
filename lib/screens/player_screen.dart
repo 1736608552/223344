@@ -3287,7 +3287,9 @@ class _PlayerScreenState extends State<PlayerScreen>
 
       if (merged.isEmpty) return;
 
-      // 启动后台测速,测完后自动切到最快源
+      // v2.8.20: 不再全量测速。进页面只测「当前正在播的那一个」——
+      //   通常已由 _selectSource 触发，这里只是兜底（没选中源时测第一个）。
+      //   要全量测速请显式传 full: true。
       _testAllSourcesInBackground();
     } catch (e) {
       if (!mounted) return;
@@ -3498,29 +3500,47 @@ class _PlayerScreenState extends State<PlayerScreen>
     _videoScale = 1.0;
     _pinchPointers.clear();
     _pinchInitialDistance = 0.0;
+    // v2.8.20: 点哪个源就测哪个 —— 只测这一路, 1~2 个来回出结果,
+    //   不影响其它源、不重排列表。进页面时的首次选中也走这里,
+    //   所以页面打开后只会有「当前源」在测, 不再是 21 个一起排队。
+    unawaited(_testSelectedSourceOnly(result));
   }
 
-  /// 后台测速所有源：并发用 M3U8Service 测速, 并按综合分从高到低排序源列表
-  /// v1.0.45: 完整测速 (分辨率 + 下载速度 + ping) 替代 v1.0.40 之前的简单 HEAD ping
+  /// 源测速。**默认只测当前正在播的那一个**，`full: true` 才全量测。
   ///
-  /// v2.3.30 测速 UX 改进: 测一个源出一个结果, 排一次.
-  ///   用户反馈 "能不能测快点太慢了" + "测一个出一个结果测一次测一个源排一次排行"
-  ///   v2.3.23 注释里写的 "颜色变化 = 排序错觉" 已经是过虑:
-  ///     - 之前 _pingState 渐变 (testing → fast/slow) 但 _sourceResults 顺序没动
-  ///       → 用户看到的 "颜色变" 跟 "排" 不一致, 所以才是错觉
-  ///   v2.3.30 改: 测完一源就 setState + _sortSourcesBySpeed, 颜色变 + 列表
-  ///     顺序变同步发生, 不再是错觉. 用户能立刻看到结果跟排行变化.
-  ///   3 并发 batch 内, 最多 3 次连续 setState (一个完成 setState 一次),
-  ///   Flutter 内部 frame scheduler 合并, 实际渲染帧数 ≈ 批大小. 性能
-  ///   跟 v2.3.23 一次 setState 几乎一致.
-  Future<void> _testAllSourcesInBackground() async {
-    // 先标记所有源为测速中
+  /// v2.8.20: 进播放页不再自动全量测速。
+  ///   原行为：页面一打开就把 21 个源排队测一遍（单源 m3u8 链 6~8s，
+  ///   3 并发 7 批 = 40~50s，v2.8.19 提到 6 并发也要 20s 以上）。而它换来的东西
+  ///   只有两样：卡片上的速度标签、末尾自动切最快源。这两样都不值得：
+  ///   ① 起播早在 `applyBatch` 里就用「首个到达的源」开始了，根本不等测速；
+  ///   ② 用户真正想知道的是「我正在看的这条路快不快」，不是另外 20 个源谁第一；
+  ///   ③ 21 个源同时真下分片会跟正在播放的流抢带宽，把观看本身拖慢。
+  ///   现在改成按需：进页面只测当前源，用户点哪个源就测哪个
+  ///   （`_testSelectedSourceOnly`），1~2 秒出结果，不碰其它源、不重排列表。
+  ///   全量测速路径保留（`full: true`），供将来做「手动全部测速」入口用。
+  ///
+  /// v1.0.45: 完整测速 (分辨率 + 下载速度 + ping) 替代 v1.0.40 之前的简单 HEAD ping
+  /// v2.3.30: 测一个源出一个结果, 排一次（仅 full 模式生效）
+  Future<void> _testAllSourcesInBackground({bool full = false}) async {
     final pending = <_SourcePingItem>[];
-    for (final s in _sourceResults) {
-      if (s.episodes.isEmpty) continue;
-      _pingState[s.source] = PingState.testing;
-      pending.add(_SourcePingItem(s));
+    if (full) {
+      for (final s in _sourceResults) {
+        if (s.episodes.isEmpty) continue;
+        _pingState[s.source] = PingState.testing;
+        pending.add(_SourcePingItem(s));
+      }
+    } else {
+      // 单源模式：只测当前选中（没选中就测第一个），且已测过就不重复测
+      if (_sourceResults.length <= 1) return;
+      final target = _selectedSource ?? _sourceResults.first;
+      if (target.episodes.isEmpty) return;
+      if (_pingState[target.source] == PingState.testing) return;
+      final done = _sourceSpeeds[target.source];
+      if (done != null && done.success) return;
+      _pingState[target.source] = PingState.testing;
+      pending.add(_SourcePingItem(target));
     }
+    if (pending.isEmpty) return;
     if (mounted) setState(() {});
 
     // v2.3.23 提速: m3u8_service.dart 内部 4 步串行变 1 步并发,
@@ -3571,9 +3591,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (!mounted) return;
         _sourceSpeeds[item.source.source] = speed;
         _pingState[item.source.source] = _stateFromSpeed(speed);
-        // v2.3.30: 每源测完立即 setState + 排序, 用户能看到 "测一个出一个,
-        //   测一次排一次". _sortSourcesBySpeed 内部已经 setState.
-        _sortSourcesBySpeed();
+        // v2.8.20: 只有全量测速才按速度重排。单源测速不重排 ——
+        //   用户刚点的那个源不该因为测出速度就跳到列表别的位置。
+        if (full) _sortSourcesBySpeed();
       }));
     }
 
@@ -3586,7 +3606,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     final cameFromHistory = widget.videoInfo.source.isNotEmpty && widget.videoInfo.index > 0;
     // v2.8.19: 预算用尽时只有部分源测过, 不拿这半个榜单去推翻正在播的源
     //   (播着播着跳源比慢更难向用户解释)。仅在压根没选中任何源时兜底选一个。
-    final canAutoSwitch = !budgetExhausted || _selectedSource == null;
+    // v2.8.20: 默认只测当前源, 榜单只有一个样本, 「自动切最快」没有意义 ——
+    //   因此该逻辑只在 full 全量测速模式下生效。
+    final canAutoSwitch = full && (!budgetExhausted || _selectedSource == null);
     if (!cameFromHistory && canAutoSwitch && _autoSelectedSource == null && _sourceResults.isNotEmpty) {
       _SourceSpeedInfo? bestSpeed;
       String? bestSource;
@@ -3611,6 +3633,30 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // v2.3.30: 不再末尾统一 sort, 上面 Future.wait 里每源测完就调过
     //   _sortSourcesBySpeed. 列表顺序在每源测完时已经最终化.
+  }
+
+  /// v2.8.20: 只测一个源 —— 用户点了哪个就测哪个。
+  ///
+  /// 与 `_testAllSourcesInBackground(full: true)` 的区别：不排队、不重排列表、
+  /// 不碰其它源。单源一次 m3u8 链（master → variant → 分片）正常 6~8s，
+  /// 用户只等这一次，且是他自己主动切源触发的，不是在页面打开时被动等待。
+  /// 已有成功结果或正在测的源直接跳过，避免连续点同一个源重复打网络。
+  Future<void> _testSelectedSourceOnly(SearchResult s) async {
+    if (!mounted) return;
+    if (s.episodes.isEmpty) return;
+    // 单源模式（从源浏览器带 initialDetail 进来）本来就只有一路，测了没意义
+    if (_sourceResults.length <= 1) return;
+    if (_pingState[s.source] == PingState.testing) return;
+    final done = _sourceSpeeds[s.source];
+    if (done != null && done.success) return;
+
+    setState(() => _pingState[s.source] = PingState.testing);
+    final speed = await _testSourceSpeed(M3U8Service(), s);
+    if (!mounted) return;
+    setState(() {
+      _sourceSpeeds[s.source] = speed;
+      _pingState[s.source] = _stateFromSpeed(speed);
+    });
   }
 
   /// v2.3.0: 测速链路简化. 之前逻辑:
@@ -5650,8 +5696,12 @@ class _PlayerScreenState extends State<PlayerScreen>
         ),
         child: Row(
           children: [
-            _buildPingIcon(state, ms),
-            const SizedBox(width: 12),
+            // v2.8.20: 未测速的源不再显示灰色问号。默认只测当前源,
+            //   若 21 个源都挂一个「?」, 列表看上去像全部异常。
+            if (state != PingState.idle) ...[
+              _buildPingIcon(state, ms),
+              const SizedBox(width: 12),
+            ],
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -5740,18 +5790,18 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// v1.0.45: 显示完整测速结果
   ///   - 测试中: "测速中"
-  ///   - idle: "待测"
+  ///   - idle: 不显示（v2.8.20 起，未测的源留空）
   ///   - 失败: "不可用"
   ///   - 成功: "720p · 1.2MB/s · 85ms" (直链没分辨率时省略)
   Widget _buildSpeedLabel(PingState state, _SourceSpeedInfo? speed, int? ms) {
+    // v2.8.20: 未测的源不显示「待测」标签。默认只测当前源,
+    //   给另外 20 个源都挂一行「待测」既刺眼又没有信息量。
+    if (state == PingState.idle) return const SizedBox.shrink();
     String text;
     Color color;
     if (state == PingState.testing) {
       text = '测速中';
       color = const Color(0xFFF59E0B);
-    } else if (state == PingState.idle) {
-      text = '待测';
-      color = const Color(0xFF9CA3AF);
     } else if (state == PingState.unavailable || speed == null || !speed.success) {
       // 测失败时如果还有旧 ms (来自 fallback HEAD ping), 显示 ms
       text = (ms != null && ms < 3000) ? '${ms}ms' : '不可用';
