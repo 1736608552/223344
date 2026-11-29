@@ -774,6 +774,14 @@ class UserDataService {
     return true;
   }
 
+  static Future<bool> getDohEnabled() async {
+    if (_dohEnabledCache != null) return _dohEnabledCache!;
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getBool(_dohEnabledKey) ?? true;
+    _dohEnabledCache = v;
+    return v;
+  }
+
   static Future<void> saveDohEnabled(bool enabled) async {
     _dohEnabledCache = enabled;
     final prefs = await SharedPreferences.getInstance();
@@ -783,6 +791,14 @@ class UserDataService {
   static String getDohProviderSync() {
     if (_dohProviderCache != null) return _dohProviderCache!;
     return 'ali';
+  }
+
+  static Future<String> getDohProvider() async {
+    if (_dohProviderCache != null) return _dohProviderCache!;
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getString(_dohProviderKey) ?? 'ali';
+    _dohProviderCache = v;
+    return v;
   }
 
   static Future<void> saveDohProvider(String providerId) async {
@@ -1605,6 +1621,14 @@ class UserDataService {
     if (_localSearchCache == null) {
       final prefs = await SharedPreferences.getInstance();
       _localSearchCache = prefs.getBool(_localSearchKey) ?? false;
+    }
+    if (_dohEnabledCache == null) {
+      final prefs = await SharedPreferences.getInstance();
+      _dohEnabledCache = prefs.getBool(_dohEnabledKey) ?? true;
+    }
+    if (_dohProviderCache == null) {
+      final prefs = await SharedPreferences.getInstance();
+      _dohProviderCache = prefs.getString(_dohProviderKey) ?? 'ali';
     }
   }
 }

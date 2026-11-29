@@ -51,6 +51,18 @@ class DohService {
     );
   }
 
+  static final Set<String> _endpointHosts = {
+    'dns.alidns.com',
+    'doh.pub',
+    'doh.360.cn',
+    'cloudflare-dns.com',
+    'dns.google',
+  };
+
+  static bool isDohEndpointHost(String host) {
+    return _endpointHosts.contains(host.toLowerCase());
+  }
+
   static final Map<String, _CacheEntry> _cache = {};
   static const Duration _cacheTtl = Duration(minutes: 5);
 

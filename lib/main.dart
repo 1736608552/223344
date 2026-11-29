@@ -22,6 +22,7 @@ import 'package:luna_tv/screens/youtube_screen.dart';
 import 'package:luna_tv/services/api_service.dart';
 import 'package:luna_tv/services/content_filter_service.dart';
 import 'package:luna_tv/services/diary_service.dart';
+import 'package:luna_tv/services/doh_service.dart';
 import 'package:luna_tv/services/douban_cache_service.dart';
 import 'package:luna_tv/services/local_mode_storage_service.dart';
 import 'package:luna_tv/services/subscription_service.dart';
@@ -252,8 +253,32 @@ class _AppWrapperState extends State<AppWrapper> {
 class _AllowBadCertsOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
-    return super.createHttpClient(context)
+    final client = super.createHttpClient(context)
       ..badCertificateCallback =
           (X509Certificate cert, String host, int port) => true;
+
+    client.connectionFactory =
+        (Uri uri, String? proxyHost, int? proxyPort) async {
+      final targetPort = uri.hasPort
+          ? uri.port
+          : (uri.scheme == 'https' ? 443 : 80);
+      if (proxyHost == null &&
+          UserDataService.getDohEnabledSync() &&
+          !DohService.isDohEndpointHost(uri.host)) {
+        final ip = await DohService.resolveHost(uri.host);
+        if (ip != null && ip.isNotEmpty) {
+          try {
+            final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
+            return await Socket.startConnect(addr, targetPort);
+          } catch (_) {}
+        }
+      }
+      return Socket.startConnect(
+        proxyHost ?? uri.host,
+        proxyPort ?? targetPort,
+      );
+    };
+
+    return client;
   }
 }

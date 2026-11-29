@@ -125,6 +125,8 @@ class _UserMenuState extends State<UserMenu> {
     final shortDramaDataSource =
         await UserDataService.getShortDramaDataSourceKey();
     final githubDataSource = await UserDataService.getGithubDataSourceKey();
+    final dohEnabled = await UserDataService.getDohEnabled();
+    final dohProvider = await UserDataService.getDohProvider();
     final preferSpeedTest = await UserDataService.getPreferSpeedTest();
     final localSearch = await UserDataService.getLocalSearch();
     // v2.6.18: 服务器地址
@@ -157,6 +159,8 @@ class _UserMenuState extends State<UserMenu> {
         _bangumiImageSource = bangumiImageSource;
         _shortDramaDataSource = shortDramaDataSource;
         _githubDataSource = githubDataSource;
+        _dohEnabled = dohEnabled;
+        _dohProvider = dohProvider;
         _preferSpeedTest = preferSpeedTest;
         _localSearch = localSearch;
         // v2.3.0: 视频加速 4 个字段已删, 不再 setState
