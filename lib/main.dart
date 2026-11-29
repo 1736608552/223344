@@ -262,16 +262,67 @@ class _AllowBadCertsOverrides extends HttpOverrides {
       final targetPort = uri.hasPort
           ? uri.port
           : (uri.scheme == 'https' ? 443 : 80);
+      final isHttps = uri.scheme == 'https' && proxyHost == null;
+
       if (proxyHost == null &&
           UserDataService.getDohEnabledSync() &&
           !DohService.isDohEndpointHost(uri.host)) {
         final ip = await DohService.resolveHost(uri.host);
         if (ip != null && ip.isNotEmpty) {
-          try {
-            final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
-            return await Socket.startConnect(addr, targetPort);
-          } catch (_) {}
+          if (isHttps) {
+            Future<Socket> connectSecureWithFallback() async {
+              Socket raw;
+              try {
+                final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
+                raw = await Socket.connect(
+                  addr,
+                  targetPort,
+                  timeout: const Duration(seconds: 5),
+                );
+              } catch (_) {
+                raw = await Socket.connect(
+                  uri.host,
+                  targetPort,
+                  timeout: const Duration(seconds: 8),
+                );
+              }
+              return SecureSocket.secure(
+                raw,
+                host: uri.host,
+                onBadCertificate: (_) => true,
+              );
+            }
+
+            return ConnectionTask.fromSocket(connectSecureWithFallback(), () {});
+          } else {
+            Future<Socket> connectPlainWithFallback() async {
+              try {
+                final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
+                return await Socket.connect(
+                  addr,
+                  targetPort,
+                  timeout: const Duration(seconds: 5),
+                );
+              } catch (_) {
+                return await Socket.connect(
+                  uri.host,
+                  targetPort,
+                  timeout: const Duration(seconds: 8),
+                );
+              }
+            }
+
+            return ConnectionTask.fromSocket(connectPlainWithFallback(), () {});
+          }
         }
+      }
+
+      if (isHttps) {
+        return SecureSocket.startConnect(
+          uri.host,
+          targetPort,
+          onBadCertificate: (_) => true,
+        );
       }
       return Socket.startConnect(
         proxyHost ?? uri.host,
