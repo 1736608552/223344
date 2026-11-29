@@ -3184,7 +3184,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         //   只有极少数源能通 → 界面被「固定 4 个源」占住，后端结果回来也晚了。
         //   改成 14s 对冲 + 20s 超时，让后端有时间把全量源交回来。
         final hedgeTimer = Timer(const Duration(seconds: 14), () {
-          if (bySource.isEmpty && mounted) {
+          if (bySource.length < 5 && mounted) {
             ensureLocalStream();
           }
         });
@@ -3198,7 +3198,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           hedgeTimer.cancel();
         }
 
-        if (bySource.isEmpty) {
+        if (bySource.length < 5) {
           ensureLocalStream();
         }
         if (localStreamFut != null) {

@@ -10,6 +10,17 @@ import org.moontechlab.selenetv.model.titlesMatch
  * 3. 明确不匹配：result 带 doubanId 但与 route 不等 → 拒绝
  */
 object SourceFilter {
+    private fun yearsCompatible(yA: String, yB: String): Boolean {
+        val a = yA.trim()
+        val b = yB.trim()
+        if (a.isEmpty() || a.equals("unknown", ignoreCase = true) || a == "未知") return true
+        if (b.isEmpty() || b.equals("unknown", ignoreCase = true) || b == "未知") return true
+        if (a == b) return true
+        val nA = a.toIntOrNull()
+        val nB = b.toIntOrNull()
+        return nA != null && nB != null && kotlin.math.abs(nA - nB) <= 1
+    }
+
     fun matchesContent(
         result: SearchResult,
         doubanId: String,
@@ -26,7 +37,7 @@ object SourceFilter {
             }
             resultDoubanId == null -> {
                 val titleOk = titlesMatch(result.title, title)
-                val yearOk = result.year == year || year.isEmpty() || result.year.isEmpty()
+                val yearOk = yearsCompatible(result.year, year)
                 titleOk && yearOk
             }
             else -> false
@@ -42,7 +53,7 @@ object SourceFilter {
         year: String,
     ): Boolean {
         val titleOk = titlesMatch(result.title, title)
-        val yearOk = result.year == year || year.isEmpty() || result.year.isEmpty()
+        val yearOk = yearsCompatible(result.year, year)
         return titleOk && yearOk
     }
 }

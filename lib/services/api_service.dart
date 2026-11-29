@@ -743,9 +743,8 @@ class ApiService {
             .toList();
         final deduped = _dedupeBySourceKey(parsed);
 
-        // v2.5.26: 命中网络后写缓存 (只缓存非空结果, 避免空结果被缓存 10 分钟)
-        //   v2.5.77: 用归一化 key 写缓存, 跟 read 一致.
-        if (deduped.isNotEmpty) {
+        // 仅当结果较完整 (>= 5 源) 时才写入长效缓存，防止网络抖动只返回 2~4 个源时将残缺结果锁定 10 分钟
+        if (deduped.length >= 5) {
           cache.setCachedSearchPage(
             sourceKey,
             normalized,

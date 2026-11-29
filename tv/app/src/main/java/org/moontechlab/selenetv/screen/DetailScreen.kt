@@ -267,11 +267,10 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     LaunchedEffect(rawResults, state.sourcesComplete, entry) {
         val displayed = when (entry) {
             is DetailEntry.History -> {
-                val group = DetailSourceResolver.historyGroupSources(rawResults, entry.source, entry.id)
-                    ?: if (state.sourcesComplete) rawResults else emptyList()
-                // 从播放记录/收藏夹进入：把入口对应的源(source+id)排到首位（稳定排序，其余顺序不变）
+                // 从播放记录/收藏夹进入：直接按标题/年份兼容匹配全量已命中源，避免聚合拆组丢失其余十几个源，
+                // 并把入口对应的源(source+id)稳定排到首位。
                 val entryKey = "${entry.source}+${entry.id}"
-                group.filter { SourceFilter.matchesByTitleYear(it, entry.title, entry.year) }
+                rawResults.filter { SourceFilter.matchesByTitleYear(it, entry.title, entry.year) }
                     .sortedByDescending { sourceKey(it) == entryKey }
             }
             else -> rawResults.filter {
@@ -326,10 +325,22 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     //    某 doubanId 出现 >= 2 次（tier2）→ 记下目标，交由 5B 拉取豆瓣详情（拉完前保持加载页）；
     //    搜索结束仍无 tier2 → 撤下加载页展示选中源自身信息；否则保持加载页等待后续结果。
     //    结算后锁定（!detailsLoading 直接返回），不因后续源流入而改变 hero，避免跳变。
+    LaunchedEffect(entry) {
+        if (entry !is DetailEntry.History && entry !is DetailEntry.SearchAggregate) return@LaunchedEffect
+        // 历史记录/聚合入口最多等待 2.5s：若仍卡在加载页（例如前几个源都不带 doubanId），直接撤掉转圈遮罩秒开页面
+        kotlinx.coroutines.delay(2500)
+        if (state.detailsLoading && tier2Target == null) {
+            state = state.copy(detailsLoading = false)
+        }
+    }
+
     LaunchedEffect(rawResults, state.sourcesComplete, entry) {
         if (entry !is DetailEntry.History && entry !is DetailEntry.SearchAggregate) return@LaunchedEffect
-        if (!state.detailsLoading) return@LaunchedEffect // 已结算，锁定，避免后续跳变
         val tier2 = DetailSourceResolver.tier2DoubanId(rawResults)
+        if (tier2 != null && tier2Target == null) {
+            tier2Target = tier2
+        }
+        if (!state.detailsLoading) return@LaunchedEffect // 已结算，锁定，避免后续跳变
         when {
             tier2 != null -> tier2Target = tier2 // 触发 5B 拉取（稳定 key，不会被 sources 变化取消）
             state.sourcesComplete -> state = state.copy(details = null, detailsLoading = false)

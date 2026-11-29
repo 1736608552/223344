@@ -499,7 +499,9 @@ object ApiService {
         
         return try {
             val responseText = connection.inputStream.bufferedReader().use(BufferedReader::readText)
-            json.decodeFromString<List<SearchResource>>(responseText)
+            val list = json.decodeFromString<List<SearchResource>>(responseText)
+            org.moontechlab.selenetv.data.local.LocalStore.saveServerSourcesBackup(list)
+            list
         } catch (e: Exception) {
             throw ApiException("响应数据解析失败: ${e.message}", statusCode)
         } finally {

@@ -23,15 +23,14 @@ object DetailSourceResolver {
     }
 
     /**
-     * 已展示源中出现 >= 2 次、且出现次数最多的 doubanId（字符串）。无则 null。
+     * 已展示源中出现次数最多的 doubanId（字符串），优先选 >= 2 次一致的，若无则回退单次有效值。无则 null。
      */
     fun tier2DoubanId(sources: List<SearchResult>): String? {
-        return sources.mapNotNull { it.doubanId }
+        val counts = sources.mapNotNull { it.doubanId?.takeIf { id -> id > 0 } }
             .groupingBy { it }
             .eachCount()
-            .filter { it.value >= 2 }
-            .maxByOrNull { it.value }
-            ?.key
-            ?.toString()
+        val strong = counts.filter { it.value >= 2 }.maxByOrNull { it.value }?.key
+        val fallback = counts.maxByOrNull { it.value }?.key
+        return (strong ?: fallback)?.toString()
     }
 }

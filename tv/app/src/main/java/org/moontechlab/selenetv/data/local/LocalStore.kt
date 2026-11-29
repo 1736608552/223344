@@ -55,9 +55,22 @@ object LocalStore {
 
     // ==================== 搜索源 ====================
 
+    private const val KEY_SERVER_SOURCES_BACKUP = "server_sources_backup"
+
     fun getSearchSources(): List<SearchResource> {
-        val s = prefs.getString(KEY_SEARCH_SOURCES, null) ?: return emptyList()
-        return safeDecode("搜索源", emptyList()) { json.decodeFromString<List<SearchResource>>(s) }
+        val s = prefs.getString(KEY_SEARCH_SOURCES, null)
+        val local = if (s != null) {
+            safeDecode("搜索源", emptyList()) { json.decodeFromString<List<SearchResource>>(s) }
+        } else emptyList()
+        if (local.isNotEmpty()) return local
+        // 本地模式未导入独立订阅时，自动回退使用已同步缓存的服务端源表，防止本地模式搜不出任何片源
+        val backup = prefs.getString(KEY_SERVER_SOURCES_BACKUP, null) ?: return emptyList()
+        return safeDecode("服务端源备份", emptyList()) { json.decodeFromString<List<SearchResource>>(backup) }
+    }
+
+    fun saveServerSourcesBackup(sources: List<SearchResource>) {
+        if (sources.isEmpty()) return
+        prefs.edit().putString(KEY_SERVER_SOURCES_BACKUP, json.encodeToString(sources)).apply()
     }
 
     fun saveSearchSources(sources: List<SearchResource>) {
