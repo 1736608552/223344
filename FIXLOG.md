@@ -1,5 +1,35 @@
 # LunaTV-Mobile 修复日记
 
+## v2.8.21 (2026-11-29)
+
+### TV 端切清晰度漏判引擎，奇数分辨率档位会花屏
+
+v2.7.98 给 TV 端加了短剧清晰度胶囊，v2.7.99 又把「单档不显示」收紧了。但**热切换档位这条路，从来没做引擎判定**。
+
+起播路径 `playEpisode` 是有的：解析结果带 `needsSoftwareDecode` 时，会把已解析好的流塞进 `pendingPreResolvedStream`、置 `forceMpvSoftForOddStream = true`，重组后换 libmpv 纯软解引擎重载，注释写的判定条件是「宽或高不等于 540 且不是 8 的倍数」。
+
+切档路径 `switchQuality` 只做了这件事：把 `opt.needsSoft` 塞进 `StreamInfo`，然后直接交给**当前**的 controller。也就是说，正在跑 ExoPlayer 硬解时切进 1.3M / 1924x1080 这类档位，这条保护完全没生效 —— 该切引擎的没切，画面就是花屏。这是 v2.7.98 遗留，v2.7.99 收尾时只修了挂载条件，没碰这里。
+
+改法与文件里既有的两种引擎切换保持一致（解码模式按钮、`onNeedMpvSoftwareFallback` 运行期兜底）：
+
+- 目标档位 `needsSoft` 且当前不在软解引擎：置 `pendingReloadAfterEngineSwitch = 当前集 to 当前进度`、`forceMpvSoftForOddStream = true`，重组后由 `LaunchedEffect(controller)` 消费这个待办重载；`playEpisode` 会按 `preferredQualityPx` 重新取档，所以进度和档位都能续上。
+- 反向对称：从奇数分辨率档切回普通档时，如果软解是「为奇数流临时开的」（用户没在解码按钮里选软解），顺手退回硬解，不让整部片长期跑在软解上。
+
+两处都在 `return` 前先把 `currentQualityLabel` 对齐目标档位，避免弹层关掉后胶囊还显示旧档。
+
+**验证局限**：本机无 Android SDK / Gradle 依赖缓存，无法编译。只做了括号平衡栈校验并与 `git show HEAD:` 基线对照 —— 前后报同一处噪声（Kotlin 字符串模板 `${}` 被正则剥离引号后括号不配对），说明未引入新的不平衡。真实编译仍靠 CI。
+
+### 手机端红果分集「只有前 3 集」核对：已有防护，无需改动
+
+TV 端 v2.7.100 修过 `incent_resource/suggestion` 的 `vid_list` 只有 3 条试看、被当全集缓存，导致第 4 集起无 vid。这次核对了手机端对应实现（`duanju_core_bridge.dart`），v2.8.0 就已经做了同一件事，且做得更完整：
+
+- `_vidListExpectCount` 记录上游声称总集数（`episode_cnt` / `episode_count` / `episodes` / `total_episodes` / `total_episode` 五种字段兜底，取历史最大值不降级）；
+- 写入前校验：建议接口那一路 `vids.length >= expect` 才写 `_vidListCache`，否则只记总集数不写缓存；
+- 读取时复核：`fetchEpisodeVidList` 命中缓存后仍比对总集数，`expect > 0 ? cached.length >= expect : cached.length > 1`，残缺则丢弃重拉并写日记；
+- 拉取后复核：结果不达集数时不入缓存，下次重拉。
+
+结论：手机端不存在这个缺陷，不做改动。
+
 ## v2.8.20 (2026-11-29)
 
 ### 「测速没必要，点了再测不更快」

@@ -582,6 +582,34 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         if (label == currentQualityLabel) return
         val resumeMs = controller.positionMs.coerceAtLeast(0L)
         if (opt.qualityPx > 0) preferredQualityPx = opt.qualityPx
+
+        // v2.8.21: 修 v2.7.98 遗留 —— 切档路径漏了引擎判定。
+        //   起播路径（playEpisode 里 needsSoftwareDecode 那段）遇到奇数非 8 对齐分辨率会切 libmpv
+        //   纯软解防花屏；但热切档原来只是把 needsSoft 塞进 StreamInfo 就喂给当前 controller，
+        //   等于这条保护在切档时完全不生效。一旦从 720P 切到 1.3M/1924x1080 这类档位，硬解直接花屏。
+        //   做法与「解码模式按钮」「onNeedMpvSoftwareFallback」保持一致：置引擎标记 + 记录续播位置，
+        //   重组后由 LaunchedEffect(controller) 消费 pendingReloadAfterEngineSwitch 重载；
+        //   playEpisode 按 preferredQualityPx 重新取档，所以位置与档位都能续上。
+        if (opt.needsSoft && !useMpvSoftEngine && android.os.Build.VERSION.SDK_INT >= MPV_MIN_SDK) {
+            pendingReloadAfterEngineSwitch = currentEpisode to resumeMs
+            forceMpvSoftForOddStream = true
+            currentQualityLabel = opt.label
+            org.moontechlab.selenetv.ui.MoonToast.show("${opt.label} 需纯软解，已切换 libmpv 防花屏")
+            return
+        }
+
+        // 反向对称处理：从奇数分辨率档切回普通档时，若软解只是「为奇数流临时开的」
+        //   （用户自己没在解码按钮里选软解），顺手退回硬解，别让整部片长期跑在软解上。
+        if (!opt.needsSoft && forceMpvSoftForOddStream &&
+            currentDecodeModeState != org.moontechlab.selenetv.service.AppDataService.DecodeMode.SOFTWARE
+        ) {
+            pendingReloadAfterEngineSwitch = currentEpisode to resumeMs
+            forceMpvSoftForOddStream = false
+            currentQualityLabel = opt.label
+            org.moontechlab.selenetv.ui.MoonToast.show("已切回硬解")
+            return
+        }
+
         scope.launch {
             try {
                 val streamInfo = org.moontechlab.selenetv.hongguo.StreamInfo(
