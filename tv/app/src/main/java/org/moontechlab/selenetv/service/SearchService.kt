@@ -45,8 +45,14 @@ sealed class SearchEvent {
  */
 object SearchService {
     private const val TAG = "SearchService"
-    private const val SEARCH_TIMEOUT_MS = 15000L
-    private const val SINGLE_SOURCE_TIMEOUT_MS = 13000L
+    // 实测（21 个 CMS 站并发、两个关键词各一轮）：正常返回的站点全部在 4.25s 内给响应，
+    // 中位 2.4~3.9s；真正没有响应的是 TLS 握手被重置/域名无法解析这一类，旧上限给了 13s，
+    // 它们会一直挂到那时才报错，把整轮搜索的「定格时刻」拖到 6~7s 甚至更久。
+    // 因此单站上限收到 6s（对最慢正常站留 1.4 倍余量），整轮 8s 封顶：
+    // 正常情况下 4~4.5s 全部到齐，最迟 8s 必定定格，不再被死站拖尾。
+    // 整轮取 8s 而非 6s，是给「精品短剧」专网源留余量——它和常规源共享同一个总预算。
+    private const val SEARCH_TIMEOUT_MS = 8000L
+    private const val SINGLE_SOURCE_TIMEOUT_MS = 6000L
     private const val SSE_CONNECT_TIMEOUT_MS = 15000
 
     // 搜索运行在服务自有的 scope 上，stopSearch 才能真正持有并取消 Job
@@ -225,7 +231,7 @@ object SearchService {
                 )
             )
         } catch (e: TimeoutCancellationException) {
-            handleSourceError(resource, "搜索超时（13秒）")
+            handleSourceError(resource, "搜索超时（6秒）")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -311,7 +317,7 @@ object SearchService {
                 )
             )
         )
-        _eventFlow.emit(SearchEvent.Error("搜索超时（15秒）"))
+        _eventFlow.emit(SearchEvent.Error("搜索超时（8秒）"))
         _eventFlow.emit(SearchEvent.Complete)
         _isSearching = false
     }

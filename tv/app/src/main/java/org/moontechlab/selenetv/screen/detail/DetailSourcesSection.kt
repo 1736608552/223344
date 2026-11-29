@@ -106,7 +106,9 @@ fun DetailSourcesSection(
             )
             if (!complete && progress != null && progress.totalSources > 0) {
                 Text(
-                    text = "${progress.completedSources}/${progress.totalSources}",
+                    // 这里的分子分母是「站点」不是「源」：站点搜不到也会计入完成数。
+                    // 旧文案只写 15/21，会被读成「有 15 个源却只显示 4 张卡」，故明确标注口径。
+                    text = "已搜 ${progress.completedSources}/${progress.totalSources} 站 · 命中 ${sources.size} 源",
                     color = Color.White.copy(alpha = 0.5f),
                     fontSize = 12.sp,
                     modifier = Modifier.padding(bottom = 2.dp),
