@@ -164,8 +164,12 @@ fun SettingsTab(
     var bangumiProxyEnabled by remember { mutableStateOf(true) }
     var githubDataSource by remember { mutableStateOf("CDN 加速") }
     var showGithubDataSourceDialog by remember { mutableStateOf(false) }
+    var dohEnabled by remember { mutableStateOf(AppDataService.isDohEnabled()) }
+    var dohProvider by remember { mutableStateOf(AppDataService.getDohProvider()) }
+    var showDohProviderDialog by remember { mutableStateOf(false) }
     val workerProxyFocusRequester = remember { FocusRequester() }
     val githubDataSourceFocusRequester = remember { FocusRequester() }
+    val dohProviderFocusRequester = remember { FocusRequester() }
 
     // 缓存清理确认弹框状态
     var showClearDoubanCacheDialog by remember { mutableStateOf(false) }
@@ -423,9 +427,24 @@ fun SettingsTab(
                 SettingRow(
                     label = "GitHub 加速 (更新/下载)",
                     value = githubDataSource.ifEmpty { "CDN 加速" },
-                    showDivider = false,
                     onClick = { showGithubDataSourceDialog = true },
                     modifier = Modifier.focusRequester(githubDataSourceFocusRequester)
+                )
+                SettingRow(
+                    label = "DoH 防污染解析",
+                    value = if (dohEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !dohEnabled
+                        dohEnabled = next
+                        AppDataService.setDohEnabled(next)
+                    }
+                )
+                SettingRow(
+                    label = "DoH 服务商",
+                    value = org.moontechlab.selenetv.service.DohProvider.fromId(dohProvider).displayName,
+                    showDivider = false,
+                    onClick = { showDohProviderDialog = true },
+                    modifier = Modifier.focusRequester(dohProviderFocusRequester)
                 )
 
                 if (!isLocalMode) {
@@ -722,6 +741,28 @@ fun SettingsTab(
                     AppDataService.saveGithubDataSource(displayName)
                     githubDataSource = displayName
                 }
+                onClose()
+            },
+            onDismiss = onClose
+        )
+    }
+
+    // DoH 服务商选择弹框
+    AnimatedSelectDialog(
+        visible = showDohProviderDialog,
+        onDismiss = { showDohProviderDialog = false },
+        onClosed = { dohProviderFocusRequester.requestFocus() }
+    ) { onClose ->
+        val entries = org.moontechlab.selenetv.service.DohProvider.entries
+        SourceSelectDialogContent(
+            title = "选择 DoH 服务商",
+            options = entries.map { it.displayName },
+            currentValue = org.moontechlab.selenetv.service.DohProvider.fromId(dohProvider).displayName,
+            onSelected = { displayName ->
+                val picked = entries.firstOrNull { it.displayName == displayName }
+                    ?: org.moontechlab.selenetv.service.DohProvider.ALI
+                AppDataService.setDohProvider(picked.id)
+                dohProvider = picked.id
                 onClose()
             },
             onDismiss = onClose

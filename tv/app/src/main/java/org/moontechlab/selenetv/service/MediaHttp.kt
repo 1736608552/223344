@@ -52,6 +52,7 @@ object MediaHttp {
             })
             val ssl = SSLContext.getInstance("TLS").apply { init(null, trustAll, SecureRandom()) }
             OkHttpClient.Builder()
+                .dns(DohDns)
                 .sslSocketFactory(ssl.socketFactory, trustAll[0] as X509TrustManager)
                 .hostnameVerifier { _, _ -> true }
                 .retryOnConnectionFailure(true)
@@ -59,7 +60,7 @@ object MediaHttp {
                 .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
         } catch (e: Exception) {
-            OkHttpClient.Builder().retryOnConnectionFailure(true).build()
+            OkHttpClient.Builder().dns(DohDns).retryOnConnectionFailure(true).build()
         }
     }
 }

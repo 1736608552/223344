@@ -831,4 +831,27 @@ object AppDataService {
             .putBoolean(KEY_GITHUB_PROXY_ENABLED, enabled)
             .apply()
     }
+
+    // ==================== DoH 防污染解析配置 ====================
+
+    private const val KEY_DOH_ENABLED = "doh_enabled"
+    private const val KEY_DOH_PROVIDER = "doh_provider"
+
+    fun isDohEnabled(): Boolean {
+        return prefs.getBoolean(KEY_DOH_ENABLED, true)
+    }
+
+    fun setDohEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DOH_ENABLED, enabled).apply()
+        DohDns.clearCache()
+    }
+
+    fun getDohProvider(): String {
+        return prefs.getString(KEY_DOH_PROVIDER, DohProvider.ALI.id) ?: DohProvider.ALI.id
+    }
+
+    fun setDohProvider(providerId: String) {
+        prefs.edit().putString(KEY_DOH_PROVIDER, providerId).apply()
+        DohDns.clearCache()
+    }
 }
