@@ -3074,26 +3074,33 @@ class _PlayerScreenState extends State<PlayerScreen>
       bool hasPreferredSelected = false;
 
       List<SearchResult> filterCandidates(List<SearchResult> raw) {
-        var strict = raw
-            .where((r) =>
-                r.episodes.isNotEmpty &&
-                SearchResultRanker.resultMatchesQueryStrict(
-                  r,
-                  title,
-                  widget.videoInfo.year,
-                ))
-            .toList();
-        if (strict.isNotEmpty) return strict;
+        final playable =
+            raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
+        if (playable.isEmpty) return const [];
 
-        if (widget.videoInfo.year.isNotEmpty &&
-            widget.videoInfo.year != 'unknown') {
-          strict = raw
-              .where((r) =>
-                  r.episodes.isNotEmpty &&
-                  SearchResultRanker.resultMatchesQueryStrict(r, title, ''))
-              .toList();
+        // v2.8.17: 原来「严格匹配结果非空就直接返回」，导致只要有两个源年份对得上，
+        //   其余年份差 >=2 的源永远不会被二次召回 —— 源数被钉死在 2~4，且长期不变。
+        //   现在改成追加式：严格命中排在前面（保证自动选源、排序不受影响），
+        //   放宽年份的命中补在后面，整体只增不减。
+        final strict = <SearchResult>[];
+        final relaxed = <SearchResult>[];
+        for (final r in playable) {
+          if (SearchResultRanker.resultMatchesQueryStrict(
+              r, title, widget.videoInfo.year)) {
+            strict.add(r);
+          } else if (SearchResultRanker.resultMatchesQueryStrict(r, title, '')) {
+            relaxed.add(r);
+          }
         }
-        return strict;
+        if (strict.isNotEmpty) {
+          if (relaxed.isEmpty) return strict;
+          final strictKeys = strict.map((r) => r.source).toSet();
+          return [
+            ...strict,
+            ...relaxed.where((r) => !strictKeys.contains(r.source)),
+          ];
+        }
+        return relaxed;
       }
 
       void applyBatch(List<SearchResult> incoming) {
@@ -3190,10 +3197,30 @@ class _PlayerScreenState extends State<PlayerScreen>
         });
 
         try {
-          final serverResults = await ApiService.fetchSourcesData(title)
+          final first = await ApiService.fetchSourcesData(title)
               .timeout(const Duration(seconds: 20), onTimeout: () => const []);
           if (!mounted) return;
-          applyBatch(serverResults);
+          applyBatch(first);
+
+          // v2.8.17: 源数明显偏少时绕过缓存重取一次。
+          //   后端 /api/search 把「部分采集站 15s 内没返回」的不完整结果也标了
+          //   `Cache-Control: public, max-age=cache_time`（默认 7200s），于是这份
+          //   残缺结果会在边缘节点躺两小时，期间所有人搜同一部片都只有那几条。
+          //   客户端拦不住缓存，只能用带时间戳的 URL 换一份实时聚合结果。
+          if (first.length < 5) {
+            DiaryService.add(
+                '[SourceFilter] 首取仅 ${first.length} 个源, 绕过边缘缓存重取一次');
+            final fresh =
+                await ApiService.fetchSourcesData(title, bypassCache: true)
+                    .timeout(const Duration(seconds: 15),
+                        onTimeout: () => const []);
+            if (!mounted) return;
+            if (fresh.length > first.length) {
+              DiaryService.add(
+                  '[SourceFilter] 绕缓存重取: ${first.length} -> ${fresh.length} 个源');
+              applyBatch(fresh);
+            }
+          }
         } finally {
           hedgeTimer.cancel();
         }

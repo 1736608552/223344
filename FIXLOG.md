@@ -1,5 +1,63 @@
 # LunaTV-Mobile 修复日记
 
+## v2.8.17 (2026-11-29)
+
+### 手机端「同一部片有时 21 个源、有时 2 个、有时 4 个」
+
+现象：同一部剧反复进播放页，播放源数量在 21 / 4 / 2 之间跳，且短时间反复进出一致。
+搜索页看到的源名却总是齐全的。
+
+链路逐段核对后，这不是一个 bug，是四处缺陷叠加：
+
+**1. 播放页与搜索页走的不是同一个接口（结构差异）**
+
+- 搜索页 `lib/screens/search_screen.dart:59` 走 `/api/search/ws`：SSE 逐源推回，
+  `src/app/api/search/ws/route.ts:84` 单源超时 **20s**，完成一个推一个，且流式响应
+  不参与 CDN 缓存 → 21 个源迟早都会到。
+- 播放页 `lib/screens/player_screen.dart` 走 `ApiService.fetchSourcesData()` →
+  `/api/search`：一次性聚合，`src/app/api/search/route.ts:57` 单源超时 **15s**，
+  超时源直接丢弃，`Promise.allSettled` 有多少交多少。
+
+**2. 后端把「残缺结果」也标成了可公开缓存（这是 2 小时级的直接原因）**
+
+`route.ts:119-128` 无论结果是否完整，都返回：
+
+```
+Cache-Control: public, max-age=<cache_time>
+Vercel-CDN-Cache-Control: public, s-maxage=<cache_time>
+```
+
+`getCacheTime()` 默认 **7200 秒**（`src/lib/config.ts:449`）。于是首次命中时若有几个
+采集站 15s 内没回来，这份只有 2~4 条的结果会被边缘节点缓存两小时，期间同一片名
+（同 URL）的所有请求都拿这一份。只有空结果才跳过缓存（`route.ts:114`）。
+
+**3. 客户端降级直连只能打通少数站（4 的来源）**
+
+`first.length < 5` 时启动 `SearchService.searchStream()` 客户端直连，单源 12s 超时
+（`lib/services/search_service.dart:183`）。手机网络下多数采集站域名不可达，
+能返回的通常就是 2~4 个 —— 这段行为在代码注释里早被记成「固定 4 个源」
+（`player_screen.dart` 对冲定时器注释）。
+
+**4. 年份放宽是「全有或全无」（2 的确定性来源）**
+
+`filterCandidates()` 原来的写法是：严格（标题+年份 ±1）结果非空就直接返回，
+只有严格结果**完全为空**时才放宽年份重试。只要有两个源的年份对得上，其余年份
+差 ≥2 的源永远不会被二次召回，源数被钉死在一两个。
+
+改法：
+
+- `fetchSourcesData()` 新增 `bypassCache` 参数：跳过本地 10 分钟内存缓存，并给 URL
+  加 `_t=<毫秒时间戳>`，用不同 URL 绕开边缘节点缓存拿实时聚合结果。
+- 播放页首次取源 `< 5` 时自动带 `bypassCache` 重取一次（15s 预算），取回更多就并入。
+  首次命中快路径完全不变，只有源数偏少才多付这一次请求。
+- 本地缓存读路径补上 `< 5 视为未命中`，与 v2.8.16 的「>= 5 才写」对齐。
+- `filterCandidates()` 改成追加式：严格命中排前（自动选源、测速排序不受影响），
+  放宽年份的命中补后，整体只增不减。
+
+**遗留（需改后端才能根治）**：`/api/search` 应只在「所有源都已完成」时才发
+`Cache-Control: public`，否则发 `no-store`；或把单源超时与 SSE 对齐成 20s。
+这一条要改 `LunaTV` 仓库并重新部署 Vercel 才生效，客户端这版是绕过它。
+
 ## v2.8.6 (2026-11-27)
 
 ### 车机版「切线路 2 必报错」+「清晰度只剩一个 1080P」
