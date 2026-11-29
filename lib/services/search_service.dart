@@ -180,7 +180,7 @@ class SearchService {
   /// v2.7.75: 流式并发搜源 — 每个采集源一有结果立刻推送，绝不因 1 个慢源/死源卡住整页。
   static Stream<List<SearchResult>> searchStream(
     String query, {
-    Duration perSourceTimeout = const Duration(seconds: 7),
+    Duration perSourceTimeout = const Duration(seconds: 12),
   }) {
     final controller = StreamController<List<SearchResult>>();
     () async {

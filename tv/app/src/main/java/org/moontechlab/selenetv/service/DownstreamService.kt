@@ -14,6 +14,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.moontechlab.selenetv.model.SearchResource
 import org.moontechlab.selenetv.model.SearchResult
 import java.io.BufferedReader
@@ -23,6 +25,7 @@ import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -44,10 +47,19 @@ data class SearchPageResult(
 object DownstreamService {
     private const val TAG = "DownstreamService"
     private const val MAX_SEARCH_PAGES = 5
-    private const val REQUEST_TIMEOUT = 8000 // 8秒超时
-    private const val DETAIL_TIMEOUT = 10000 // 详情请求 10 秒超时
+    private const val REQUEST_TIMEOUT = 12000 // 12秒超时
+    private const val DETAIL_TIMEOUT = 12000 // 详情请求 12 秒超时
     private const val UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+    private val okClient: OkHttpClient by lazy {
+        MediaHttp.httpClient.newBuilder()
+            .connectTimeout(REQUEST_TIMEOUT.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(REQUEST_TIMEOUT.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -118,6 +130,24 @@ object DownstreamService {
                 name.contains("uc影音") || name.contains("uc_speed")
             },
             targetApi = "https://bfzyapi.com/api.php/provide/vod/"
+        ),
+        // 07_jsonplayer_jx: M3U8切片聚合通用解析 / jsonplayer.com -> iKun资源
+        GuluMapping(
+            match = { key, name, api ->
+                api.contains("jsonplayer.com") || key.contains("jsonplayer") ||
+                name.contains("m3u8切片聚合")
+            },
+            targetApi = "https://ikunzyapi.com/api.php/provide/vod/"
+        ),
+        // api.ukuapi.com 301 重定向至 api.ukuapi88.com
+        GuluMapping(
+            match = { _, _, api -> api.contains("api.ukuapi.com") },
+            targetApi = "https://api.ukuapi88.com/api.php/provide/vod/"
+        ),
+        // 其他未知 ?url= 网页解析站兜底
+        GuluMapping(
+            match = { _, _, api -> api.contains("?url=") },
+            targetApi = "https://hhzyapi.com/api.php/provide/vod/"
         )
     )
 
@@ -239,45 +269,32 @@ object DownstreamService {
         }
 
         try {
-            val connection = URL(url).openConnection() as HttpURLConnection
-            
-            // 对 HTTPS 连接设置信任所有证书
-            if (connection is HttpsURLConnection) {
-                connection.sslSocketFactory = trustAllSslContext.socketFactory
-                connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
-            }
-            
-            connection.requestMethod = "GET"
-            connection.connectTimeout = REQUEST_TIMEOUT
-            connection.readTimeout = REQUEST_TIMEOUT
-            connection.setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-            )
-            connection.setRequestProperty("Accept", "application/json")
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", UA)
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-Language", "zh-CN,zh;q=0.9")
+                .build()
 
-            // 检查 403 状态码，缓存 forbidden
-            if (connection.responseCode == 403) {
-                SearchCacheService.setCachedSearchPage(
-                    resource.key, query, page,
-                    CachedPageStatus.FORBIDDEN, emptyList()
-                )
-                return SearchPageResult(emptyList(), 1)
-            }
+            val responseBody = okClient.newCall(req).execute().use { resp ->
+                if (resp.code == 403) {
+                    SearchCacheService.setCachedSearchPage(
+                        resource.key, query, page,
+                        CachedPageStatus.FORBIDDEN, emptyList()
+                    )
+                    return SearchPageResult(emptyList(), 1)
+                }
 
-            if (connection.responseCode !in 200..299) {
-                return SearchPageResult(emptyList(), 1)
-            }
+                if (!resp.isSuccessful) {
+                    return SearchPageResult(emptyList(), 1)
+                }
 
-            // 尝试从响应头获取编码
-            val contentType = connection.contentType
-            val charset = contentType?.let {
-                Regex("charset=([^;]+)").find(it)?.groupValues?.get(1)?.lowercase()?.trim()
-            }
-
-            // 获取响应体
-            val responseBody = connection.inputStream.use { inputStream ->
-                val bytes = inputStream.readBytes()
+                val contentType = resp.header("Content-Type")
+                val charset = contentType?.let {
+                    Regex("charset=([^;]+)").find(it)?.groupValues?.get(1)?.lowercase()?.trim()
+                }
+                val bytes = resp.body?.bytes() ?: return SearchPageResult(emptyList(), 1)
                 when (charset) {
                     "gbk", "gb2312" -> {
                         try {
@@ -299,8 +316,6 @@ object DownstreamService {
                     }
                 }
             }
-
-            connection.disconnect()
 
             val data = json.parseToJsonElement(responseBody).jsonObject
             val list = data["list"]?.jsonArray
@@ -553,30 +568,24 @@ object DownstreamService {
      * 简单 GET（信任所有证书），失败/非 2xx 返回 null。详情拉取用，与搜索分页解耦。
      */
     private fun httpGet(url: String, accept: String): String? {
-        var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                if (this is HttpsURLConnection) {
-                    sslSocketFactory = trustAllSslContext.socketFactory
-                    hostnameVerifier = HostnameVerifier { _, _ -> true }
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", UA)
+                .header("Accept", accept)
+                .header("Accept-Language", "zh-CN,zh;q=0.9")
+                .build()
+            okClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "httpGet 非 2xx: ${resp.code} url=$url")
+                    return null
                 }
-                requestMethod = "GET"
-                connectTimeout = DETAIL_TIMEOUT
-                readTimeout = DETAIL_TIMEOUT
-                setRequestProperty("User-Agent", UA)
-                setRequestProperty("Accept", accept)
+                resp.body?.string()
             }
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                Log.w(TAG, "httpGet 非 2xx: $code url=$url")
-                return null
-            }
-            connection.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
         } catch (e: Exception) {
             Log.e(TAG, "httpGet 失败: $url ${e.message}")
             null
-        } finally {
-            connection?.disconnect()
         }
     }
 }

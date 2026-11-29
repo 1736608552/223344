@@ -29,7 +29,7 @@ class SearchPageResult {
 class DownstreamService {
   /// 共享 Keep-Alive 连接池，避免每个采集源/分页重复新建 TLS 连接
   static final http.Client _httpClient = http.Client();
-  static const Duration _searchPageTimeout = Duration(seconds: 7);
+  static const Duration _searchPageTimeout = Duration(seconds: 12);
   /// 咕噜咕噜官方专线映射表 (对齐 Web 端 downstream.ts 与官方 GuluGuluTV 架构)
   /// 将代理解析接口（如 1ljx.com/?url=、jx.playerjy.com/?url=、jx.xmflv.com/?url= 等）
   /// 自动映射为对应高可用直连秒播切片 CMS 接口
@@ -73,6 +73,20 @@ class DownstreamService {
         name.contains('uc影音') ||
         name.contains('uc_speed')) {
       return 'https://bfzyapi.com/api.php/provide/vod/';
+    }
+    // 07_jsonplayer_jx: M3U8切片聚合通用解析 / jsonplayer.com -> iKun资源
+    if (apiLower.contains('jsonplayer.com') ||
+        key.contains('jsonplayer') ||
+        name.contains('m3u8切片聚合')) {
+      return 'https://ikunzyapi.com/api.php/provide/vod/';
+    }
+    // api.ukuapi.com 301 重定向至 api.ukuapi88.com
+    if (apiLower.contains('api.ukuapi.com')) {
+      return 'https://api.ukuapi88.com/api.php/provide/vod/';
+    }
+    // 其他未知 ?url= 网页解析站兜底，防止拿 ?url= 直接拼 ?ac=videolist 报错
+    if (apiLower.contains('?url=')) {
+      return 'https://hhzyapi.com/api.php/provide/vod/';
     }
     return rawApi;
   }
@@ -252,27 +266,27 @@ class DownstreamService {
         }
 
         String year = 'unknown';
-        if (item['vod_year'] != null && item['vod_year'] != '') {
-          final yearMatch =
-              RegExp(r'\d{4}').firstMatch(item['vod_year'] as String);
+        final rawYear = item['vod_year']?.toString() ?? '';
+        if (rawYear.isNotEmpty) {
+          final yearMatch = RegExp(r'\d{4}').firstMatch(rawYear);
           if (yearMatch != null) {
             year = yearMatch.group(0)!;
           }
         }
 
         return {
-          'id': item['vod_id'].toString(),
-          'title': (item['vod_name'] as String)
+          'id': item['vod_id']?.toString() ?? '',
+          'title': (item['vod_name']?.toString() ?? '')
               .trim()
               .replaceAll(RegExp(r'\s+'), ' '),
-          'poster': item['vod_pic'],
+          'poster': item['vod_pic']?.toString() ?? '',
           'episodes': episodes,
           'episodes_titles': titles,
           'source': resource.key,
           'source_name': resource.name,
           'class': item['vod_class'],
           'year': year,
-          'desc': _cleanHtmlTags(item['vod_content'] ?? ''),
+          'desc': _cleanHtmlTags(item['vod_content']?.toString() ?? ''),
           'type_name': item['type_name'],
           'douban_id': item['vod_douban_id'],
         };
@@ -283,7 +297,9 @@ class DownstreamService {
           .map((result) => SearchResult.fromJson(result))
           .toList();
 
-      final pageCount = page == 1 ? (data['pagecount'] as int? ?? 1) : 1;
+      final pageCount = page == 1
+          ? (int.tryParse(data['pagecount']?.toString() ?? '') ?? 1)
+          : 1;
 
       // 缓存成功的搜索结果
       cache.setCachedSearchPage(
