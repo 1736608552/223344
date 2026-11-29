@@ -3526,10 +3526,46 @@ class _PlayerScreenState extends State<PlayerScreen>
     // v2.3.23 提速: m3u8_service.dart 内部 4 步串行变 1 步并发,
     //   单源测速从 ~6s → ~2s, 3 并发批 6 个源 6s 测完, 比 v2.3.22 12s 快 2 倍
     // v2.3.30: 测一个源出一个结果 — 测完一源立即 setState + 排序
-    const maxConcurrent = 3;
+    //
+    // v2.8.19: 修「测速要等四五十秒」的三处结构性慢点。原先 3 并发 + 单源预算
+    //   10s(m3u8 链) + 5s(fallback) = 最坏 15s, 21 个源排成 7 批、每批都要等批内
+    //   最慢的那一个, 端到端 40~50s。用户在源列表上看到的就是「一个一个慢慢出」。
+    //   改三件事:
+    //   ① 并发 3 → 6。批数 7 → 4, 总时长理论上砍一半。没有开到 21 是因为每个源
+    //      要真下 1MB 分片 + 64KB fallback, 并发太高会互相抢带宽, 测出来的
+    //      KB/s 反而失真, 还会拖慢正在播放的那一路。
+    //   ② 当前已选中的源提到第一批。用户最关心的是「现在这条路快不快」,
+    //      不该排在第 15 位才轮到。
+    //   ③ 整个流程 24s 总预算。超时后不再起新批次, 未测的回落 idle(不显示转圈),
+    //      并且本次跳过「自动切最快源」——样本不完整时切源, 等于用半个榜单
+    //      去推翻用户正在看的这条, 播着播着跳源比慢更难解释。
+    const maxConcurrent = 6;
+    const totalBudget = Duration(seconds: 24);
+    final startedAt = DateTime.now();
+    var budgetExhausted = false;
     final m3u8 = M3U8Service();
+
+    final playingKey = _selectedSource?.source ?? '';
+    if (playingKey.isNotEmpty) {
+      final idx = pending.indexWhere((e) => e.source.source == playingKey);
+      if (idx > 0) {
+        pending.insert(0, pending.removeAt(idx));
+      }
+    }
+
     for (var i = 0; i < pending.length; i += maxConcurrent) {
-      final batch = pending.skip(i).take(maxConcurrent);
+      if (DateTime.now().difference(startedAt) > totalBudget) {
+        budgetExhausted = true;
+        final skipped = pending.length - i;
+        DiaryService.add(
+            '[Video] 测速总预算 ${totalBudget.inSeconds}s 用尽, 跳过剩余 $skipped 个源 (已测 ${i}/${pending.length})');
+        for (var j = i; j < pending.length; j++) {
+          _pingState.remove(pending[j].source.source);
+        }
+        if (mounted) setState(() {});
+        break;
+      }
+      final batch = pending.skip(i).take(maxConcurrent).toList();
       await Future.wait(batch.map((item) async {
         final speed = await _testSourceSpeed(m3u8, item.source);
         if (!mounted) return;
@@ -3548,7 +3584,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     //   会重置到 0, 导致每次历史播放都从第 1 集开始
     // v2.3.14: 跟 v2.3.0 score 公式方向一致, 越小越好. 失败源 (score = 1<<30) 排最后.
     final cameFromHistory = widget.videoInfo.source.isNotEmpty && widget.videoInfo.index > 0;
-    if (!cameFromHistory && _autoSelectedSource == null && _sourceResults.isNotEmpty) {
+    // v2.8.19: 预算用尽时只有部分源测过, 不拿这半个榜单去推翻正在播的源
+    //   (播着播着跳源比慢更难向用户解释)。仅在压根没选中任何源时兜底选一个。
+    final canAutoSwitch = !budgetExhausted || _selectedSource == null;
+    if (!cameFromHistory && canAutoSwitch && _autoSelectedSource == null && _sourceResults.isNotEmpty) {
       _SourceSpeedInfo? bestSpeed;
       String? bestSource;
       for (final s in _sourceResults) {
