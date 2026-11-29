@@ -3078,29 +3078,52 @@ class _PlayerScreenState extends State<PlayerScreen>
             raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
         if (playable.isEmpty) return const [];
 
-        // v2.8.17: 原来「严格匹配结果非空就直接返回」，导致只要有两个源年份对得上，
-        //   其余年份差 >=2 的源永远不会被二次召回 —— 源数被钉死在 2~4，且长期不变。
-        //   现在改成追加式：严格命中排在前面（保证自动选源、排序不受影响），
-        //   放宽年份的命中补在后面，整体只增不减。
-        final strict = <SearchResult>[];
-        final relaxed = <SearchResult>[];
+        final strict = playable
+            .where((r) => SearchResultRanker.resultMatchesQueryStrict(
+                r, title, widget.videoInfo.year))
+            .toList();
+
+        // v2.8.18: 原来只有「严格结果完全为空」才放宽，于是只要有两三个源年份
+        //   刚好等于入口年份，其余源就永远进不来 —— 源数被钉死在 2~4。
+        //   但直接忽略年份放宽会把同名不同季的剧串进来（v2.8.17 刚为此撤了 ±1 容差），
+        //   所以这里只做一件事：参考年份本身可能错（豆瓣首播年 vs 采集站标注年），
+        //   用标题命中结果里出现最多的年份重算一次，整组仍必须是同一年，不跨年混部。
+        if (strict.length >= 3) return strict;
+
+        final yearCount = <String, int>{};
         for (final r in playable) {
-          if (SearchResultRanker.resultMatchesQueryStrict(
-              r, title, widget.videoInfo.year)) {
-            strict.add(r);
-          } else if (SearchResultRanker.resultMatchesQueryStrict(r, title, '')) {
-            relaxed.add(r);
+          if (!SearchResultRanker.resultMatchesQueryStrict(r, title, '')) {
+            continue;
           }
+          final y = r.year.trim();
+          if (y.isEmpty || y == 'unknown') continue;
+          yearCount[y] = (yearCount[y] ?? 0) + 1;
         }
-        if (strict.isNotEmpty) {
-          if (relaxed.isEmpty) return strict;
-          final strictKeys = strict.map((r) => r.source).toSet();
-          return [
-            ...strict,
-            ...relaxed.where((r) => !strictKeys.contains(r.source)),
-          ];
+        if (yearCount.isEmpty) return strict;
+
+        var majorityYear = '';
+        var majorityCount = 0;
+        yearCount.forEach((y, c) {
+          if (c > majorityCount) {
+            majorityYear = y;
+            majorityCount = c;
+          }
+        });
+        if (majorityYear.isEmpty || majorityYear == widget.videoInfo.year) {
+          return strict;
         }
-        return relaxed;
+
+        final byMajorityYear = playable
+            .where((r) => SearchResultRanker.resultMatchesQueryStrict(
+                r, title, majorityYear))
+            .toList();
+        if (byMajorityYear.length > strict.length) {
+          DiaryService.add(
+              '[SourceFilter] 参考年份 ${widget.videoInfo.year} 命中 ${strict.length} 个, '
+              '改用多数年份 $majorityYear 命中 ${byMajorityYear.length} 个');
+          return byMajorityYear;
+        }
+        return strict;
       }
 
       void applyBatch(List<SearchResult> incoming) {
@@ -3202,7 +3225,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           if (!mounted) return;
           applyBatch(first);
 
-          // v2.8.17: 源数明显偏少时绕过缓存重取一次。
+          // v2.8.18: 源数明显偏少时绕过缓存重取一次。
           //   后端 /api/search 把「部分采集站 15s 内没返回」的不完整结果也标了
           //   `Cache-Control: public, max-age=cache_time`（默认 7200s），于是这份
           //   残缺结果会在边缘节点躺两小时，期间所有人搜同一部片都只有那几条。

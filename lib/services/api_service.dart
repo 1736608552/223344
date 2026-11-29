@@ -707,7 +707,7 @@ class ApiService {
   ///   归一化不改变原 query (UI 显示不变), 只在网络请求时改写.
   static Future<List<SearchResult>> fetchSourcesData(
     String query, {
-    // v2.8.17: 绕过本地内存缓存 + 给 URL 加时间戳绕过后端 CDN 缓存。
+    // v2.8.18: 绕过本地内存缓存 + 给 URL 加时间戳绕过后端 CDN 缓存。
     //   后端 `/api/search` 的响应头是 `Cache-Control: public, max-age=<cache_time>`
     //   （默认 7200s），首次命中时若有采集站 15s 内没返回，这份残缺结果会被
     //   边缘节点缓存两个小时，之后所有请求都只拿到那几条源。
@@ -726,7 +726,7 @@ class ApiService {
         // 缓存里存的就是 List<SearchResult>, 直接 cast 返回
         try {
           final list = (cached.data as List).cast<SearchResult>();
-          // v2.8.17: 条数过少的缓存视为未命中。v2.8.16 只拦了写入（>=5 才写），
+          // v2.8.18: 条数过少的缓存视为未命中。v2.8.16 只拦了写入（>=5 才写），
           //   但升级前/其它写入路径残留的残缺缓存仍会在 10 分钟内把源数钉死。
           if (list.length >= 5) return list;
         } catch (_) {
