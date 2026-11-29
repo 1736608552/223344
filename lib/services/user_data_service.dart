@@ -762,6 +762,35 @@ class UserDataService {
     return proxy.isNotEmpty ? 'github_proxy' : 'cdn';
   }
 
+  // ==================== DoH 防污染解析配置 ====================
+
+  static const String _dohEnabledKey = 'doh_enabled';
+  static const String _dohProviderKey = 'doh_provider';
+  static bool? _dohEnabledCache;
+  static String? _dohProviderCache;
+
+  static bool getDohEnabledSync() {
+    if (_dohEnabledCache != null) return _dohEnabledCache!;
+    return true;
+  }
+
+  static Future<void> saveDohEnabled(bool enabled) async {
+    _dohEnabledCache = enabled;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_dohEnabledKey, enabled);
+  }
+
+  static String getDohProviderSync() {
+    if (_dohProviderCache != null) return _dohProviderCache!;
+    return 'ali';
+  }
+
+  static Future<void> saveDohProvider(String providerId) async {
+    _dohProviderCache = providerId;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_dohProviderKey, providerId);
+  }
+
   static String getGithubDataSourceDisplayName(String key) {
     switch (key) {
       case 'cdn':

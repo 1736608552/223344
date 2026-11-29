@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:luna_tv/services/user_data_service.dart';
+import 'package:luna_tv/services/doh_service.dart';
 import 'package:luna_tv/screens/login_screen.dart';
 import 'package:luna_tv/services/douban_cache_service.dart';
 import 'package:luna_tv/services/page_cache_service.dart';
@@ -47,6 +48,8 @@ class _UserMenuState extends State<UserMenu> {
   String _bangumiDataSource = 'direct';
   String _bangumiImageSource = 'direct';
   // v2.5.29: 短剧 + GitHub 数据源选择项 (跟 TMDB/Bangumi 同 UX)
+  bool _dohEnabled = UserDataService.getDohEnabledSync();
+  String _dohProvider = UserDataService.getDohProviderSync();
   String _shortDramaDataSource = 'direct';
   String _githubDataSource = 'cdn';
   String _version = '';
@@ -1961,6 +1964,47 @@ class _UserMenuState extends State<UserMenu> {
                         (_githubDataSource == 'github_proxy' &&
                             _tmdbProxyDomain.isNotEmpty))
                     ? const Color(0xFF22C55E)
+                    : const Color(0xFF9ca3af),
+              ),
+              _buildDivider(),
+              _buildOptionSelector(
+                title: 'DoH 防污染解析',
+                currentValue: _dohEnabled ? '开启' : '关闭',
+                options: const ['开启', '关闭'],
+                onChanged: (value) async {
+                  final next = value == '开启';
+                  await UserDataService.saveDohEnabled(next);
+                  DohService.clearCache();
+                  if (!mounted) return;
+                  setState(() {
+                    _dohEnabled = next;
+                  });
+                },
+                icon: LucideIcons.shieldCheck,
+                iconColor: _dohEnabled
+                    ? const Color(0xFF22C55E)
+                    : const Color(0xFF9ca3af),
+              ),
+              _buildDivider(),
+              _buildOptionSelector(
+                title: 'DoH 服务商',
+                currentValue: DohService.getProvider(_dohProvider).name,
+                options: DohService.providers.map((e) => e.name).toList(),
+                onChanged: (value) async {
+                  final picked = DohService.providers.firstWhere(
+                    (e) => e.name == value,
+                    orElse: () => DohService.providers.first,
+                  );
+                  await UserDataService.saveDohProvider(picked.id);
+                  DohService.clearCache();
+                  if (!mounted) return;
+                  setState(() {
+                    _dohProvider = picked.id;
+                  });
+                },
+                icon: LucideIcons.globe,
+                iconColor: _dohEnabled
+                    ? const Color(0xFF38BDF8)
                     : const Color(0xFF9ca3af),
               ),
               _buildDivider(),
