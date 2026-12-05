@@ -657,7 +657,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         val osVer = values["os_version"] ?: "12"
         val devType = values["device_type"] ?: "PGT-AN10"
         val channel = values["channel"] ?: "vivo_8662_64"
-        val verName = values["version_name"] ?: "7.4.3.32"
+        val verName = values["version_name"] ?: "7.4.5.32"
         val device = proto(
             f(1, 1L, "sint"),
             f(2, 2L, "sint"),

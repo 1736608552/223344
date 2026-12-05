@@ -222,6 +222,90 @@ object HongguoStreamResolver {
         return null
     }
 
+    /** video_detail/v1 的 V5 签名 query 顺序（对齐 hongguo-android-cast AppEpisodeList）。 */
+    private val videoDetailKeys = listOf(
+        "aid", "app_name", "version_code", "version_name", "update_version_code",
+        "manifest_version_code", "os", "ssmix", "channel", "device_platform",
+        "device_type", "device_brand", "os_version", "os_api", "ac", "language",
+        "host_abi", "iid", "cdid", "device_id", "_rticket"
+    )
+
+    private fun gzipBytes(raw: ByteArray): ByteArray =
+        java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(raw) }
+        }.toByteArray()
+
+    /**
+     * 2026-12-05: 红果 7.4.5.32 起 video_detail 只认 V5 信封
+     * （x-khronos / x-helios / x-medusa，f21=369）+ gzip body + biz_param。
+     * 旧 signer.sign() 走的是 6.7.5 的 f21=312 旧信封，服务端会回 200 空包或
+     * 只回前 3 集试看，表现为「分集列表不完整 3/84」。
+     */
+    private fun signVideoDetail(
+        cleanId: String,
+        profile: PlaybackDeviceSession.Profile
+    ): Pair<Signer.Request, ByteArray> {
+        val payload = JSONObject()
+            .put("series_id", cleanId)
+            .put(
+                "biz_param",
+                JSONObject()
+                    .put("caller_scene", "single_col")
+                    .put("detail_page_version", 0)
+                    .put("from_video_id", "")
+                    .put("need_all_video_definition", false)
+                    .put("need_mp4_align", false)
+                    .put("source", 4)
+                    .put("video_id_type", 1)
+            )
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        val body = gzipBytes(payload)
+        val values = linkedMapOf(
+            "aid" to "8662",
+            "app_name" to "novelread",
+            "version_code" to VendorConstants.mobileV5VersionCode,
+            "version_name" to VendorConstants.mobileV5VersionName,
+            "update_version_code" to VendorConstants.mobileV5VersionCode,
+            "manifest_version_code" to VendorConstants.mobileV5VersionCode,
+            "os" to "android",
+            "ssmix" to "a",
+            "channel" to (profile.values["channel"] ?: VendorConstants.mobileV5Channel),
+            "device_platform" to "android",
+            "device_type" to (profile.values["device_type"] ?: VendorConstants.mobileV5DeviceType),
+            "device_brand" to (profile.values["device_brand"] ?: "HONOR"),
+            "os_version" to (profile.values["os_version"] ?: VendorConstants.mobileV5OsVersion),
+            "os_api" to (profile.values["os_api"] ?: "36"),
+            "ac" to "wifi",
+            "language" to "zh",
+            "host_abi" to "arm64-v8a",
+            "iid" to (profile.values["iid"] ?: profile.values["install_id"] ?: ""),
+            "cdid" to (profile.values["cdid"] ?: VendorConstants.cdid),
+            "device_id" to (profile.values["device_id"] ?: "")
+        )
+        val signed = signer.signPlaybackV5Keys(
+            "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/",
+            values,
+            body,
+            videoDetailKeys
+        )
+        return signed to body
+    }
+
+    private fun buildVideoDetailRequest(signed: Signer.Request, body: ByteArray): Request {
+        val req = Request.Builder()
+            .url(signed.url)
+            .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        for ((k, v) in signed.headers) {
+            req.header(k, v)
+        }
+        req.header("User-Agent", VendorConstants.mobileV5Ua)
+        req.header("Accept", "application/json")
+        req.header("Content-Type", "application/json; charset=utf-8")
+        req.header("Content-Encoding", "gzip")
+        return req.build()
+    }
+
     /**
      * v2.7.94: 官方 `video_detail` 接口优先取全剧分集 vid 列表。
      *
@@ -237,23 +321,20 @@ object HongguoStreamResolver {
      */
     private fun fetchVidsFromVideoDetail(cleanId: String): List<String> {
         val profile = PlaybackDeviceSession.shared.profile(client)
-        val payload = """{"series_id":"$cleanId"}""".toByteArray()
-        val signed = signer.sign(
-            "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/",
-            profile.values,
-            payload
-        )
-        val req = Request.Builder()
-            .url(signed.url)
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        for ((k, v) in signed.headers) {
-            req.header(k, v)
-        }
-        val resp = client.newCall(req.build()).execute()
+        val (signed, body) = signVideoDetail(cleanId, profile)
+        val resp = client.newCall(buildVideoDetailRequest(signed, body)).execute()
         val bodyStr = resp.body?.string() ?: return emptyList()
+        if (!resp.isSuccessful || bodyStr.isBlank()) {
+            HongguoDiagnostic.log(
+                "WARN", "stream_resolver", "VIDEO_DETAIL_EMPTY",
+                "video_detail 空响应 HTTP=${resp.code} len=${bodyStr.length}: $cleanId"
+            )
+            return emptyList()
+        }
         val json = JSONObject(bodyStr)
         if (json.optInt("Code", json.optInt("code", -1)) != 0) return emptyList()
-        val videoData = json.optJSONObject("data")?.optJSONObject("video_data") ?: return emptyList()
+        val data = json.optJSONObject("data") ?: return emptyList()
+        val videoData = data.optJSONObject("video_data") ?: data
 
         val videoList = videoData.optJSONArray("video_list") ?: return emptyList()
         val pairs = mutableListOf<Pair<Int, String>>()
@@ -272,6 +353,9 @@ object HongguoStreamResolver {
         // 完整性校验：只收全量列表。集数对不上（付费剧只下发免费集）就让上层回落到网页通道，
         // 避免把「前 3 集」当成「全剧」缓存下来，造成后面的集永远取不到。
         val expected = videoData.optInt("episode_cnt", 0)
+        if (expected > 0) {
+            episodeExpectCache[cleanId] = maxOf(episodeExpectCache[cleanId] ?: 0, expected)
+        }
         if (expected > 0 && vids.size < expected) {
             HongguoDiagnostic.log(
                 "WARN", "stream_resolver", "VIDEO_DETAIL_INCOMPLETE",
@@ -318,7 +402,8 @@ object HongguoStreamResolver {
         try {
             val apiVids = fetchVidsFromVideoDetail(cleanId)
             if (apiVids.isNotEmpty()) {
-                storeEpisodeVids(cleanId, apiVids, expectedCount)
+                val apiExpect = maxOf(expectedCount, episodeExpectCache[cleanId] ?: 0, apiVids.size)
+                storeEpisodeVids(cleanId, apiVids, apiExpect)
                 return apiVids
             }
         } catch (e: Exception) {
@@ -425,24 +510,11 @@ object HongguoStreamResolver {
 
         // 通道 2 (官方 App 原生接口抖动重试兜底，使用合法会话设备身份)
         val devProfile = PlaybackDeviceSession.shared.profile(client)
-        val payload = """{"series_id":"$cleanId"}""".toByteArray()
         for (attempt in 0..1) {
             try {
-                val signed = signer.sign(
-                    "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/",
-                    devProfile.values,
-                    payload
-                )
-
-                val req = Request.Builder()
-                    .url(signed.url)
-                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-                for ((k, v) in signed.headers) {
-                    req.header(k, v)
-                }
-
-                val resp = client.newCall(req.build()).execute()
+                val (signed, detailBody) = signVideoDetail(cleanId, devProfile)
+                val req = buildVideoDetailRequest(signed, detailBody)
+                val resp = client.newCall(req).execute()
                 val bodyStr = resp.body?.string() ?: throw IOException("Empty response from video_detail")
                 val json = JSONObject(bodyStr)
                 if (json.optInt("Code", json.optInt("code", 0)) != 0) {
@@ -849,6 +921,8 @@ object HongguoStreamResolver {
             val queryParams = linkedMapOf(
                 "aid" to "8662",
                 "app_name" to "novelread",
+                // 这条通道走 X-Argus/X-Ladon/X-Gorgon 旧信封（Signer.medusa f21=312 /
+                // v04.06.04-ml-android），版本号必须与信封自洽，故保持 73532，不随 V5 升到 74532。
                 "version_code" to "73532",
                 "version_name" to "7.3.5.32",
                 "manifest_version_code" to "73532",
@@ -1153,8 +1227,8 @@ object HongguoStreamResolver {
             "aid" to "8662",
             "app_name" to "novelread",
             "cdid" to cdid,
-            "version_code" to "73532",
-            "version_name" to "7.3.5.32",
+            "version_code" to VendorConstants.mobileV5VersionCode,
+            "version_name" to VendorConstants.mobileV5VersionName,
             "device_platform" to "android",
             "os" to "android",
             "ssmix" to "a",
@@ -1163,13 +1237,13 @@ object HongguoStreamResolver {
             "language" to "zh",
             "os_api" to "34",
             "os_version" to "14",
-            "manifest_version_code" to "73532",
+            "manifest_version_code" to VendorConstants.mobileV5VersionCode,
             "resolution" to "1080*2400",
             "dpi" to "440",
-            "update_version_code" to "73532",
+            "update_version_code" to VendorConstants.mobileV5VersionCode,
             "host_abi" to "arm64-v8a",
             "dragon_device_type" to "phone",
-            "pv_player" to "73532",
+            "pv_player" to VendorConstants.mobileV5VersionCode,
             "compliance_status" to "0",
             "need_personal_recommend" to "1",
             "player_so_load" to "1",
@@ -1534,7 +1608,15 @@ object HongguoStreamResolver {
     private fun doResolve(vid: String, maxQuality: Int = 1080, seriesId: String = ""): Map<String, Any?> {
         val cleanVid = vid.trim()
         if (!cleanVid.matches(Regex("[0-9]{1,32}"))) {
-            throw IllegalArgumentException("Invalid vid: $vid")
+            // 2026-11-27 起红果网页只下发 v1_ 开头的混淆 token，player_v1 只认纯数字 vid。
+            // 这里给出可读原因，避免上层只看到 Kotlin require 的 "Failed requirement."。
+            HongguoDiagnostic.log(
+                "WARN", "stream_resolver", "VID_NON_NUMERIC",
+                "收到非数字 vid（v1_ 混淆 token），需先走 video_detail 换数字 vid: ${cleanVid.take(32)}"
+            )
+            throw IllegalArgumentException(
+                "v1_ 混淆 vid 不能直接取流，请先通过 video_detail 获取数字 vid: ${cleanVid.take(32)}"
+            )
         }
 
         // v2.7.95: video_tab 提到第一位。实测（2026-11-26 17:20）：

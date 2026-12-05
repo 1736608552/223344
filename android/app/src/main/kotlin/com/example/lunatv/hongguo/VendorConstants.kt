@@ -6,11 +6,13 @@ import android.content.SharedPreferences
 import kotlin.random.Random
 
 internal object VendorConstants {
-    const val MOBILE_V5_UA = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+    const val MOBILE_V5_UA = "com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
     // video_tab 恢复通道专用 UA（对齐 upstream miniReelMobileV5RecoveryUA）。上游对这条 GET
     // 用的是 Android 16 / 25053RT47C / Cronet 画像，与 POST 的 PGT-AN10 不一致；
     // 沿用 POST 的 UA 打这条接口同样只回 200 空包。
-    const val MOBILE_V5_RECOVERY_UA = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    const val MOBILE_V5_RECOVERY_UA = "com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    // 旧 Gorgon/Argus 信封（Signer.medusa f21=312 / v04.06.04-ml-android / 67503104）
+    // 配套版本仍是 73532，UA 不能跟着 V5 升到 74532，否则信封与 UA 版本错位会被网关拒。
     const val VIDEO_UA = "com.phoenix.read/73532 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
     const val APP_UA = "com.phoenix.read/73532 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001)"
 
@@ -178,8 +180,8 @@ internal object VendorConstants {
             "channel" to "update_64",
             "aid" to "8662",
             "app_name" to "novelread",
-            "version_code" to "73532",
-            "version_name" to "7.3.5.32",
+            "version_code" to mobileV5VersionCode,
+            "version_name" to mobileV5VersionName,
             "device_platform" to "android",
             "os" to "android",
             "ssmix" to "a",
@@ -188,13 +190,13 @@ internal object VendorConstants {
             "language" to "zh",
             "os_api" to "34",
             "os_version" to "14",
-            "manifest_version_code" to "73532",
+            "manifest_version_code" to mobileV5VersionCode,
             "resolution" to "1080*2400",
             "dpi" to "440",
-            "update_version_code" to "73532",
+            "update_version_code" to mobileV5VersionCode,
             "host_abi" to "arm64-v8a",
             "dragon_device_type" to "phone",
-            "pv_player" to "73532",
+            "pv_player" to mobileV5VersionCode,
             "compliance_status" to "0",
             "need_personal_recommend" to "1",
             "player_so_load" to "1",
@@ -211,8 +213,11 @@ internal object VendorConstants {
 
     @Volatile var mobileV5Endpoint: String = DEFAULT_V5_ENDPOINT
     @Volatile var mobileV5Ua: String = MOBILE_V5_UA
-    @Volatile var mobileV5VersionCode: String = "74332"
-    @Volatile var mobileV5VersionName: String = "7.4.3.32"
+    // 2026-12-05: 红果已切 7.4.5.32（74532）。旧 7.4.3.32 会被服务端回 HTTP 200 空包，
+    // 表现为「通道2 preload 返回空 / 通道1 RESOLVE_ERROR」。对齐 hongguo-android-cast
+    // PlaybackRuntimeConfig.DEFAULT（74532 / 7.4.5.32 / f21=369）。
+    @Volatile var mobileV5VersionCode: String = "74532"
+    @Volatile var mobileV5VersionName: String = "7.4.5.32"
     @Volatile var mobileV5Channel: String = "vivo_8662_64"
     @Volatile var mobileV5DeviceType: String = "PGT-AN10"
     @Volatile var mobileV5OsVersion: String = "12"

@@ -1115,7 +1115,12 @@ class DuanjuCoreBridge {
           'seriesId': cleanId,
         });
         if (rawList != null && rawList.isNotEmpty) {
-          final list = rawList.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+          // 2026-12-05: 只收纯数字 vid。红果网页下发的 v1_ 混淆 token 不能直接进 player_v1，
+          // 否则原生 resolve 会抛 RESOLVE_ERROR / Failed requirement.。
+          final list = rawList
+              .map((e) => e.toString().trim())
+              .where((s) => RegExp(r'^\d{1,32}$').hasMatch(s))
+              .toList();
           if (list.isNotEmpty) {
             if (kDebugMode) {
               print('[DuanjuBridge] 原生 Android 官方 App 接口获取章节成功: 剧集=$cleanId, 共${list.length}集');
@@ -1263,7 +1268,12 @@ class DuanjuCoreBridge {
           'seriesId': cleanId,
         });
         if (rawList != null && rawList.isNotEmpty) {
-          final list = rawList.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+          // 2026-12-05: 只收纯数字 vid。红果网页下发的 v1_ 混淆 token 不能直接进 player_v1，
+          // 否则原生 resolve 会抛 RESOLVE_ERROR / Failed requirement.。
+          final list = rawList
+              .map((e) => e.toString().trim())
+              .where((s) => RegExp(r'^\d{1,32}$').hasMatch(s))
+              .toList();
           if (list.isNotEmpty) {
             return list;
           }
@@ -1706,10 +1716,11 @@ class DuanjuCoreBridge {
         final q = <String, String>{
           'aid': '8662',
           'app_name': 'novelread',
-          'version_code': '73532',
-          'version_name': '7.3.5.32',
-          'manifest_version_code': '73532',
-          'update_version_code': '73532',
+          // 2026-12-05: 红果已切 7.4.5.32；旧 7.3.5.32 的 video_detail 只回前 3 集。
+          'version_code': '74532',
+          'version_name': '7.4.5.32',
+          'manifest_version_code': '74532',
+          'update_version_code': '74532',
           'channel': 'update_64',
           'device_platform': 'android',
           'os': 'android',
@@ -1728,17 +1739,32 @@ class DuanjuCoreBridge {
         };
 
         final queryStr = q.entries.map((e) => '${e.key}=${e.value}').join('&');
-        final payloadMap = {'series_id': cleanId};
-        final bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(payloadMap)));
+        final payloadMap = {
+          'series_id': cleanId,
+          'biz_param': {
+            'caller_scene': 'single_col',
+            'detail_page_version': 0,
+            'from_video_id': '',
+            'need_all_video_definition': false,
+            'need_mp4_align': false,
+            'source': 4,
+            'video_id_type': 1,
+          },
+        };
+        // 2026-12-05: 官方 App 的 video_detail 请求体是 gzip 压缩的，且 X-SS-STUB 取
+        // 压缩后字节的 MD5。未压缩 body 会被网关判为异常客户端，回 HTTP 200 空包。
+        final rawBody = utf8.encode(jsonEncode(payloadMap));
+        final bodyBytes = Uint8List.fromList(gzip.encode(rawBody));
         final signHeaders = _signHongguo(queryStr, bodyBytes, now);
 
         final uri = Uri.parse('https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?$queryStr');
         final resp = await http.post(
           uri,
           headers: {
-            'User-Agent': 'com.phoenix.read/7.3.5.32 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
+            'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
             'Accept': 'application/json',
             'Content-Type': 'application/json; charset=utf-8',
+            'Content-Encoding': 'gzip',
             'X-XS-From-Web': '0',
             'Sdk-Version': '2',
             'Cookie': 'store-region=cn; store-region-src=fallback; install_id=$iid',

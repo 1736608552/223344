@@ -214,8 +214,9 @@ internal object VendorConstants {
 
     @Volatile var mobileV5Endpoint: String = DEFAULT_V5_ENDPOINT
     @Volatile var mobileV5Ua: String = MOBILE_V5_UA
-    @Volatile var mobileV5VersionCode: String = "74332"
-    @Volatile var mobileV5VersionName: String = "7.4.3.32"
+    // 2026-12-05: 对齐红果 7.4.5.32（74532）。旧 7.4.3.32 会被服务端回 200 空包。
+    @Volatile var mobileV5VersionCode: String = "74532"
+    @Volatile var mobileV5VersionName: String = "7.4.5.32"
     @Volatile var mobileV5Channel: String = "vivo_8662_64"
     @Volatile var mobileV5DeviceType: String = "PGT-AN10"
     @Volatile var mobileV5OsVersion: String = "12"

@@ -1,5 +1,35 @@
 # LunaTV-Mobile 修复日记
 
+## v2.8.24 (2026-12-05)
+
+### 红果短剧三通道全灭：分集接口换 video_detail、签名升 7.4.5.32 / V5、v1_ 混淆 vid 直接抛 require
+
+用户反馈红果短剧第 1 集起不来，诊断面板停在「等待起播」，日志三条同时报错：
+
+```
+[短剧] 分集列表不完整 3/84，跳过缓存等下次重拉 (id=7704504409945803801)
+[短剧] 通道1 原生取流异常: PlatformException(RESOLVE_ERROR, Failed requirement., null, null)
+[短剧] 通道2 官方App预加载接口返回空
+[短剧] 匹配选集 vid=v1_7O9flBBf9qbOP8MjkctLs149fkM (总集数=3)
+```
+
+**根因是红果在 11-27 ~ 12-02 连做两次协议变更，三条通道全部踩中：**
+
+1. **分集只回 3 集（11-27）**：`incent_resource/suggestion` 的 `vid_list` 现在只下发前 3 集试看，且给的是 `v1_7O9flBBf9qbOP8MjkctLs149fkM` 这类混淆 token，不是 `player_v1` 能吃的纯数字 vid。全量 84 集必须走 `POST /novel/player/video_detail/v1/`。
+2. **video_detail 用旧信封被拒**：原 `fetchVidsFromVideoDetail` 走 `signer.sign()`，即 6.7.5 的旧 Argus/Gorgon 信封（`f21=312`、`v04.06.04-ml-android`、`version_code=67503104`）。12-02 起服务端只认 V5（`x-khronos` / `x-helios` / `x-medusa`、`f21=369`），旧信封回 HTTP 200 空包或残缺列表。
+3. **RESOLVE_ERROR 是 require 崩溃，不是网络错误**：`doResolve` 拿到 `v1_` token 后直接 `require` 数字 vid，Kotlin 抛的默认消息就是 `Failed requirement.`，把真实原因盖掉了。
+
+**改法**
+
+- `HongguoStreamResolver` 新增 `signVideoDetail()`：20 字段 query 顺序对齐官方 `AppEpisodeList`，`version_code=74532`、`manifest/update_version_code` 同步、`f21=369`、`_rticket` 循环到 `branchClass==12` 才签；body 先 `gzip` 再签，`X-SS-STUB` 用压缩后字节的 MD5。`fetchVidsFromVideoDetail` 与通道 2 全部切到这条，`episode_cnt` 回写 `episodeExpectCache` 做完整性校验，避免把「前 3 集」当全集缓存。
+- `doResolve` 遇到 `v1_` 不再裸 `require`，改为带 `VID_NON_NUMERIC` 诊断的可读异常，上层能直接看到「需先走 video_detail 换数字 vid」。
+- 版本策略按信封分开：V5 路径（video_detail / video_tab / single_video_model / mobile_v5）统一 **74532 / 7.4.5.32**；旧 Argus 的 `single_registered` 与 `DeviceRegister` 保持 **73532 / 7.3.5.32** —— 旧信封配新版本号会错位被拒，两套不能统一。
+- `VendorConstants.device`（`PlaybackDeviceSession.profile()` 的身份来源）里的 `version_code` / `manifest_version_code` / `update_version_code` / `pv_player` 改为引用 `mobileV5VersionCode`，以后升版本只需改一处；`MOBILE_V5_UA`、`MOBILE_V5_RECOVERY_UA` 同步 74532，`VIDEO_UA` / `APP_UA` 保持 73532 给旧信封用。
+- Dart 兜底 `_fetchHongguoAppEpisodeVids` 同步 74532 + `biz_param`，body 改 `gzip.encode()` 并补 `Content-Encoding: gzip`。
+
+**验证点**：修复后诊断日志应出现 `VIDEO_DETAIL_OK video_detail 全量 84 集 (episode_cnt=84)`；若仍是 `VIDEO_DETAIL_EMPTY len=0`，说明 V5 信封还没过，按 `_rticket` → `f21` → `did/iid` 顺序查。
+
+
 ## v2.8.23 (2026-11-30)
 
 ### 「海贼王第一季真人版收不到源」：标题匹配把「第一季」和「括号」当成了不同字
