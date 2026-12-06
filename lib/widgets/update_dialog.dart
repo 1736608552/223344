@@ -102,23 +102,8 @@ class _UpdateDialogState extends State<UpdateDialog> {
       }
       final filePath = '${dir.path}${Platform.pathSeparator}$fileName';
 
-      // 构建多通道加速镜像候选列表（默认全走 CDN 加速，杜绝代理 URL 干扰）
-      final candidateUrls = <String>[];
-      final String rawGithubUrl;
-      if (downloadUrl.contains('github.com/')) {
-        rawGithubUrl = 'https://github.com/${downloadUrl.split("github.com/").last}';
-      } else {
-        rawGithubUrl = downloadUrl;
-      }
-
-      if (rawGithubUrl.startsWith('https://github.com/')) {
-        candidateUrls.add('https://ghfast.top/$rawGithubUrl');
-        candidateUrls.add('https://ghproxy.net/$rawGithubUrl');
-        candidateUrls.add('https://mirror.ghproxy.com/$rawGithubUrl');
-        candidateUrls.add(rawGithubUrl);
-      } else {
-        candidateUrls.add(downloadUrl);
-      }
+      // 每次下载前自动并发 Ping 测速所有 GitHub 加速 CDN，优先走延迟最低的可用线路
+      final candidateUrls = await VersionService.rankDownloadUrlsByPing(downloadUrl);
 
       final dio = Dio();
       bool downloadedSuccessfully = false;

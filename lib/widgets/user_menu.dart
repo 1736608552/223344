@@ -1932,11 +1932,7 @@ class _UserMenuState extends State<UserMenu> {
                 title: 'GitHub 数据源',
                 currentValue: UserDataService.getGithubDataSourceDisplayName(
                     _githubDataSource),
-                options: const [
-                  'CDN 加速',
-                  'GitHub Worker 加速',
-                  '直连',
-                ],
+                options: UserDataService.getGithubDataSourceDisplayNames(),
                 onChanged: (value) async {
                   final key = UserDataService
                       .getGithubDataSourceKeyFromDisplayName(value);
@@ -1945,7 +1941,7 @@ class _UserMenuState extends State<UserMenu> {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(
                         content: Text(
-                          '请先在下方「代理 URL」输入 worker 地址, 已自动切换为「CDN 加速」',
+                          '请先在下方「代理 URL」输入 worker 地址, 已自动切换为「自动测速优选 (CDN)」',
                         ),
                         duration: Duration(seconds: 3),
                       ),
@@ -1964,7 +1960,7 @@ class _UserMenuState extends State<UserMenu> {
                   });
                 },
                 icon: LucideIcons.code,
-                iconColor: (_githubDataSource == 'cdn' ||
+                iconColor: (UserDataService.isCdnGithubDataSource(_githubDataSource) ||
                         (_githubDataSource == 'github_proxy' &&
                             _tmdbProxyDomain.isNotEmpty))
                     ? const Color(0xFF22C55E)

@@ -13,34 +13,110 @@ class VersionService {
   static const String githubApiUrl = 'https://api.github.com/repos/1736608552/LunaTV-Release/releases/latest';
   static const String _dismissedVersionKey = 'dismissed_version';
 
-  // 极速高可用国内直连 CDN 镜像源列表（毫秒级响应，杜绝 GFW 阻断）
+  // 极速高可用国内直连 CDN 镜像源列表（每次检查/下载均并发 Ping 测速选延迟最低线路）
+  static const List<String> githubCdnPrefixes = [
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+    'https://ghproxy.cn/',
+    'https://hk.gh-proxy.com/',
+    'https://ghproxy.net/',
+    'https://mirror.ghproxy.com/',
+  ];
+
   static const List<String> _cdnChangelogMirrors = [
     'https://fastly.jsdelivr.net/gh/1736608552/223344@main/.github/changelogs.json',
     'https://cdn.jsdelivr.net/gh/1736608552/223344@main/.github/changelogs.json',
     'https://testingcf.jsdelivr.net/gh/1736608552/223344@main/.github/changelogs.json',
+    'https://gcore.jsdelivr.net/gh/1736608552/223344@main/.github/changelogs.json',
   ];
 
   static const List<String> _cdnPubspecMirrors = [
     'https://fastly.jsdelivr.net/gh/1736608552/223344@main/pubspec.yaml',
     'https://cdn.jsdelivr.net/gh/1736608552/223344@main/pubspec.yaml',
     'https://testingcf.jsdelivr.net/gh/1736608552/223344@main/pubspec.yaml',
-    'https://raw.gitmirror.com/1736608552/223344/main/pubspec.yaml',
+    'https://gcore.jsdelivr.net/gh/1736608552/223344@main/pubspec.yaml',
+    'https://gh-proxy.com/https://raw.githubusercontent.com/1736608552/223344/main/pubspec.yaml',
+    'https://ghfast.top/https://raw.githubusercontent.com/1736608552/223344/main/pubspec.yaml',
+    'https://ghproxy.cn/https://raw.githubusercontent.com/1736608552/223344/main/pubspec.yaml',
   ];
 
-  /// 将 GitHub 下载地址转换为国内极速 CDN 加速地址（不依赖用户自定义代理）
+  /// 并发 Ping 测速候选 URL，返回按延迟从低到高排序的可用 URL 列表
+  static Future<List<String>> rankUrlsByPing(
+    List<String> urls, {
+    Duration timeout = const Duration(seconds: 3),
+    bool rejectHtml = false,
+  }) async {
+    if (urls.length <= 1) return urls;
+    final results = await Future.wait(urls.map((u) async {
+      final sw = Stopwatch()..start();
+      try {
+        var resp = await http.head(
+          Uri.parse(u),
+          headers: const {'User-Agent': 'LunaTV-Ping/1.0'},
+        ).timeout(timeout);
+        if (resp.statusCode == 405 || resp.statusCode == 403) {
+          resp = await http.get(
+            Uri.parse(u),
+            headers: const {
+              'User-Agent': 'LunaTV-Ping/1.0',
+              'Range': 'bytes=0-0',
+            },
+          ).timeout(timeout);
+        }
+        sw.stop();
+        final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+        final okCode = resp.statusCode >= 200 && resp.statusCode < 400;
+        final validType = !rejectHtml || !ct.contains('text/html');
+        if (okCode && validType) {
+          return (url: u, ms: sw.elapsedMilliseconds);
+        }
+      } catch (_) {}
+      return (url: u, ms: 999999);
+    }));
+
+    results.sort((a, b) => a.ms.compareTo(b.ms));
+    final best = results.first;
+    if (best.ms < 999999) {
+      final host = Uri.tryParse(best.url)?.host ?? best.url;
+      DiaryService.add('[Update] Ping测速最快CDN: $host (${best.ms}ms)');
+    }
+    return results.map((e) => e.url).toList();
+  }
+
+  /// 为 GitHub 下载地址生成多条加速 CDN 候选列表并按实时 Ping 延迟排序
+  /// 若用户在设置中手动选定了固定 CDN 线路，则将该线路置顶，其余按 Ping 延迟排序作容灾兜底
+  static Future<List<String>> rankDownloadUrlsByPing(String rawGithubUrl) async {
+    final normalized = rawGithubUrl.startsWith('http') && rawGithubUrl.contains('github.com/')
+        ? 'https://github.com/${rawGithubUrl.split("github.com/").last}'
+        : rawGithubUrl;
+    if (!normalized.startsWith('https://github.com/')) {
+      return [rawGithubUrl];
+    }
+    final candidates = <String>[
+      for (final prefix in githubCdnPrefixes) '$prefix$normalized',
+      normalized,
+    ];
+    final ranked = await rankUrlsByPing(candidates, rejectHtml: true);
+    final preferredPrefix = UserDataService.getPreferredGithubCdnPrefix();
+    if (preferredPrefix != null) {
+      final preferredUrl = '$preferredPrefix$normalized';
+      DiaryService.add('[Update] 使用设置中手动指定的CDN线路: $preferredPrefix');
+      return [preferredUrl, ...ranked.where((u) => u != preferredUrl)];
+    }
+    return ranked;
+  }
+
+  /// 将 GitHub 下载地址转换为国内极速 CDN 加速地址
   static String buildCdnAcceleratedDownloadUrl(String originalUrl) {
     if (originalUrl.isEmpty) return originalUrl;
-    // 若已经是第三方 CDN 代理，直接返回
-    if (originalUrl.contains('ghfast.top') ||
-        originalUrl.contains('ghproxy.net') ||
-        originalUrl.contains('mirror.ghproxy.com')) {
-      return originalUrl;
+    for (final p in githubCdnPrefixes) {
+      if (originalUrl.contains(Uri.parse(p).host)) return originalUrl;
     }
-    // 规范提取原始 github.com 地址并挂载全球/国内极速 CDN
     final rawGithubUrl = originalUrl.startsWith('http') && originalUrl.contains('github.com/')
         ? 'https://github.com/${originalUrl.split("github.com/").last}'
         : originalUrl;
-    return 'https://ghfast.top/$rawGithubUrl';
+    final preferredPrefix = UserDataService.getPreferredGithubCdnPrefix();
+    return '${preferredPrefix ?? githubCdnPrefixes.first}$rawGithubUrl';
   }
 
   /// 检查是否有新版本（启动自动调用）
@@ -63,7 +139,7 @@ class VersionService {
 
       final ghSource = UserDataService.getGithubDataSourceSync();
       VersionInfo? info;
-      if (ghSource == 'cdn') {
+      if (UserDataService.isCdnGithubDataSource(ghSource)) {
         // CDN 加速模式：优先走全球 jsDelivr / CDN 镜像秒级读取，失败再降级 GitHub API
         info = await _checkViaCdnMirrors(currentVersion);
         info ??= await _checkViaGithubApi(currentVersion);
@@ -268,10 +344,77 @@ class VersionService {
     return null;
   }
 
-  /// 通道 2：通过 jsDelivr 全球加速 CDN 读取最新版本与完整更新日志（国内直连毫秒级响应）
+  /// 通道 2：并发 Ping 测速多个全球加速 CDN，优先读取 pubspec.yaml 获取准确版本号，再补充匹配更新日志
   static Future<VersionInfo?> _checkViaCdnMirrors(String currentVersion) async {
-    // 2.1 优先通过 changelogs.json 获取最新版本号与格式化更新日志
-    for (final mirrorUrl in _cdnChangelogMirrors) {
+    String latestVersion = '';
+    final preferredPrefix = UserDataService.getPreferredGithubCdnPrefix();
+    final ranked = await rankUrlsByPing(_cdnPubspecMirrors);
+    final preferredRawPubspec = preferredPrefix != null
+        ? '${preferredPrefix}https://raw.githubusercontent.com/1736608552/223344/main/pubspec.yaml'
+        : null;
+    final rankedPubspecMirrors = preferredRawPubspec != null
+        ? [preferredRawPubspec, ...ranked.where((u) => u != preferredRawPubspec)]
+        : ranked;
+
+    // 2.1 优先按 Ping 延迟从低到高通过 pubspec.yaml 获取最新版本号（每次发版必更新）
+    for (final mirrorUrl in rankedPubspecMirrors) {
+      try {
+        final response = await http.get(
+          Uri.parse(mirrorUrl),
+          headers: {
+            'User-Agent': 'Mozilla/5.0 LunaTV/$currentVersion',
+          },
+        ).timeout(const Duration(seconds: 3));
+
+        if (response.statusCode == 200 && response.body.contains('version:')) {
+          for (final line in response.body.split('\n')) {
+            final trimmed = line.trim();
+            if (trimmed.startsWith('version:')) {
+              latestVersion = _cleanVersion(trimmed.substring('version:'.length).trim());
+              break;
+            }
+          }
+          if (latestVersion.isNotEmpty) break;
+        }
+      } catch (_) {}
+    }
+
+    if (latestVersion.isNotEmpty) {
+      if (!_isNewerVersion(currentVersion, latestVersion)) return null;
+
+      // 并发 Ping 测速更新日志镜像，匹配当前最新版本说明
+      String notes = '';
+      final rankedChangelogMirrors = await rankUrlsByPing(_cdnChangelogMirrors);
+      for (final mirrorUrl in rankedChangelogMirrors) {
+        try {
+          final response = await http.get(
+            Uri.parse(mirrorUrl),
+            headers: {'User-Agent': 'Mozilla/5.0 LunaTV/$currentVersion'},
+          ).timeout(const Duration(seconds: 3));
+          if (response.statusCode == 200 && response.body.startsWith('{')) {
+            final data = json.decode(response.body) as Map<String, dynamic>;
+            notes = (data['v$latestVersion'] as String?) ??
+                (data[latestVersion] as String?) ??
+                '';
+            break;
+          }
+        } catch (_) {}
+      }
+
+      final fallback = _getFallbackDownloadInfo(latestVersion);
+      return VersionInfo(
+        currentVersion: currentVersion,
+        latestVersion: latestVersion,
+        releaseNotes: notes.isNotEmpty ? notes : '发现全新版本 v$latestVersion，点击下方按钮立即下载安装更新！',
+        downloadUrl: fallback['url'],
+        assetFileName: fallback['name'],
+        releasePageUrl: getReleaseUrl(latestVersion),
+      );
+    }
+
+    // 2.2 兜底：若 pubspec.yaml 镜像全部失败，并发 Ping 测速 changelogs.json 镜像
+    final rankedChangelogMirrors = await rankUrlsByPing(_cdnChangelogMirrors);
+    for (final mirrorUrl in rankedChangelogMirrors) {
       try {
         final response = await http.get(
           Uri.parse(mirrorUrl),
@@ -284,66 +427,24 @@ class VersionService {
           final data = json.decode(response.body) as Map<String, dynamic>;
           if (data.isNotEmpty) {
             final firstTag = data.keys.first;
-            final latestVersion = _cleanVersion(firstTag);
+            final tagVersion = _cleanVersion(firstTag);
             final notes = (data[firstTag] as String?) ?? '';
 
-            if (latestVersion.isNotEmpty && _isNewerVersion(currentVersion, latestVersion)) {
-              final fallback = _getFallbackDownloadInfo(latestVersion);
-
+            if (tagVersion.isNotEmpty && _isNewerVersion(currentVersion, tagVersion)) {
+              final fallback = _getFallbackDownloadInfo(tagVersion);
               return VersionInfo(
                 currentVersion: currentVersion,
-                latestVersion: latestVersion,
-                releaseNotes: notes.isNotEmpty ? notes : '发现全新版本 v$latestVersion，点击立即下载安装！',
+                latestVersion: tagVersion,
+                releaseNotes: notes.isNotEmpty ? notes : '发现全新版本 v$tagVersion，点击立即下载安装！',
                 downloadUrl: fallback['url'],
                 assetFileName: fallback['name'],
-                releasePageUrl: getReleaseUrl(latestVersion),
+                releasePageUrl: getReleaseUrl(tagVersion),
               );
             }
-            if (latestVersion.isNotEmpty) return null;
+            if (tagVersion.isNotEmpty) return null;
           }
         }
       } catch (_) {}
-    }
-
-    // 2.2 降级通过 pubspec.yaml 读取版本号
-    for (final mirrorUrl in _cdnPubspecMirrors) {
-      try {
-        final response = await http.get(
-          Uri.parse(mirrorUrl),
-          headers: {
-            'User-Agent': 'Mozilla/5.0 LunaTV/$currentVersion',
-          },
-        ).timeout(const Duration(seconds: 3));
-
-        if (response.statusCode == 200 && response.body.contains('version:')) {
-          final lines = response.body.split('\n');
-          String latestVersion = '';
-          for (final line in lines) {
-            final trimmed = line.trim();
-            if (trimmed.startsWith('version:')) {
-              final val = trimmed.substring('version:'.length).trim();
-              latestVersion = _cleanVersion(val);
-              break;
-            }
-          }
-
-          if (latestVersion.isNotEmpty && _isNewerVersion(currentVersion, latestVersion)) {
-            final fallback = _getFallbackDownloadInfo(latestVersion);
-
-            return VersionInfo(
-              currentVersion: currentVersion,
-              latestVersion: latestVersion,
-              releaseNotes: '发现全新版本 v$latestVersion，点击下方按钮立即下载安装更新！',
-              downloadUrl: fallback['url'],
-              assetFileName: fallback['name'],
-              releasePageUrl: getReleaseUrl(latestVersion),
-            );
-          }
-          if (latestVersion.isNotEmpty) return null;
-        }
-      } catch (_) {
-        // 当前镜像不可用，继续尝试下一个镜像源
-      }
     }
     return null;
   }

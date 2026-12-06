@@ -725,17 +725,73 @@ class UserDataService {
   //   100% 拉不到, 但不报错). 之前 v2.1.46-v2.5.28 是隐式 (配了
   //   worker URL 自动走), 现在显式让用户选.
 
+  /// GitHub 数据源与加速 CDN 线路统一配置表
+  static const List<({String key, String displayName, String? cdnPrefix})>
+      githubDataSourceOptions = [
+    (key: 'cdn', displayName: '自动测速优选 (CDN)', cdnPrefix: null),
+    (
+      key: 'cdn_gh_proxy',
+      displayName: '线路1: gh-proxy.com',
+      cdnPrefix: 'https://gh-proxy.com/'
+    ),
+    (
+      key: 'cdn_ghfast',
+      displayName: '线路2: ghfast.top',
+      cdnPrefix: 'https://ghfast.top/'
+    ),
+    (
+      key: 'cdn_ghproxy_cn',
+      displayName: '线路3: ghproxy.cn',
+      cdnPrefix: 'https://ghproxy.cn/'
+    ),
+    (
+      key: 'cdn_hk_gh_proxy',
+      displayName: '线路4: hk.gh-proxy.com',
+      cdnPrefix: 'https://hk.gh-proxy.com/'
+    ),
+    (
+      key: 'cdn_ghproxy_net',
+      displayName: '线路5: ghproxy.net',
+      cdnPrefix: 'https://ghproxy.net/'
+    ),
+    (
+      key: 'cdn_mirror_ghproxy',
+      displayName: '线路6: mirror.ghproxy.com',
+      cdnPrefix: 'https://mirror.ghproxy.com/'
+    ),
+    (key: 'github_proxy', displayName: 'GitHub Worker 加速', cdnPrefix: null),
+    (key: 'direct', displayName: '直连', cdnPrefix: null),
+  ];
+
+  static bool isCdnGithubDataSource([String? key]) {
+    final k = key ?? getGithubDataSourceSync();
+    return k == 'cdn' || k.startsWith('cdn_');
+  }
+
+  static String? getPreferredGithubCdnPrefix([String? key]) {
+    final k = key ?? getGithubDataSourceSync();
+    for (final opt in githubDataSourceOptions) {
+      if (opt.key == k) return opt.cdnPrefix;
+    }
+    return null;
+  }
+
+  static List<String> getGithubDataSourceDisplayNames() {
+    return githubDataSourceOptions.map((e) => e.displayName).toList();
+  }
+
   static Future<void> saveGithubDataSource(String key) async {
-    String cleaned;
+    String cleaned = 'cdn';
     if (key == 'github_proxy') {
       final proxy = getTmdbProxyDomainSync();
       cleaned = proxy.isNotEmpty ? 'github_proxy' : 'cdn';
-    } else if (key == 'cdn') {
-      cleaned = 'cdn';
-    } else if (key == 'direct') {
-      cleaned = 'direct';
     } else {
-      cleaned = 'cdn';
+      for (final opt in githubDataSourceOptions) {
+        if (opt.key == key) {
+          cleaned = key;
+          break;
+        }
+      }
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_githubDataSourceKey, cleaned);
@@ -746,7 +802,7 @@ class UserDataService {
     if (_githubDataSourceCache != null) return _githubDataSourceCache!;
     final prefs = await SharedPreferences.getInstance();
     final v = prefs.getString(_githubDataSourceKey);
-    if (v != null && (v == 'cdn' || v == 'github_proxy' || v == 'direct')) {
+    if (v != null && githubDataSourceOptions.any((opt) => opt.key == v)) {
       _githubDataSourceCache = v;
       return v;
     }
@@ -808,27 +864,18 @@ class UserDataService {
   }
 
   static String getGithubDataSourceDisplayName(String key) {
-    switch (key) {
-      case 'cdn':
-        return 'CDN 加速';
-      case 'github_proxy':
-        return 'GitHub Worker 加速';
-      case 'direct':
-      default:
-        return '直连';
+    for (final opt in githubDataSourceOptions) {
+      if (opt.key == key) return opt.displayName;
     }
+    return '自动测速优选 (CDN)';
   }
 
   static String getGithubDataSourceKeyFromDisplayName(String name) {
-    switch (name) {
-      case 'CDN 加速':
-        return 'cdn';
-      case 'GitHub Worker 加速':
-        return 'github_proxy';
-      case '直连':
-      default:
-        return 'direct';
+    if (name == 'CDN 加速') return 'cdn';
+    for (final opt in githubDataSourceOptions) {
+      if (opt.displayName == name) return opt.key;
     }
+    return 'direct';
   }
 
   // ===== v2.1.41: TMDB 代理 URL (用户自部署 CF Worker 加速) =====
@@ -1465,9 +1512,11 @@ class UserDataService {
       final repo = m.group(2);
       final tag = m.group(3);
       final asset = m.group(4);
-      if (githubSource == 'cdn') {
-        final wrapped = 'https://ghfast.top/$originalUrl';
-        DiaryService.add('[GitHub] buildAssetUrl: source=cdn, out=$wrapped');
+      if (isCdnGithubDataSource(githubSource)) {
+        final prefix =
+            getPreferredGithubCdnPrefix(githubSource) ?? 'https://gh-proxy.com/';
+        final wrapped = '$prefix$originalUrl';
+        DiaryService.add('[GitHub] buildAssetUrl: source=$githubSource, out=$wrapped');
         _githubAssetUrlCache[originalUrl] = wrapped;
         return wrapped;
       } else if (proxy.isNotEmpty) {

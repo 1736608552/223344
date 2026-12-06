@@ -787,17 +787,32 @@ object AppDataService {
 
     private const val KEY_GITHUB_DATA_SOURCE = "github_data_source"
 
-    enum class GithubDataSource(val key: String, val displayName: String) {
-        CDN("cdn", "CDN 加速"),
+    enum class GithubDataSource(
+        val key: String,
+        val displayName: String,
+        val cdnPrefix: String? = null
+    ) {
+        CDN("cdn", "自动测速优选 (CDN)"),
+        CDN_GH_PROXY("cdn_gh_proxy", "线路1: gh-proxy.com", "https://gh-proxy.com/"),
+        CDN_GHFAST("cdn_ghfast", "线路2: ghfast.top", "https://ghfast.top/"),
+        CDN_GHPROXY_CN("cdn_ghproxy_cn", "线路3: ghproxy.cn", "https://ghproxy.cn/"),
+        CDN_HK_GH_PROXY("cdn_hk_gh_proxy", "线路4: hk.gh-proxy.com", "https://hk.gh-proxy.com/"),
+        CDN_GHPROXY_NET("cdn_ghproxy_net", "线路5: ghproxy.net", "https://ghproxy.net/"),
+        CDN_MIRROR_GHPROXY("cdn_mirror_ghproxy", "线路6: mirror.ghproxy.com", "https://mirror.ghproxy.com/"),
         WORKER("github_proxy", "GitHub Worker 加速"),
         DIRECT("direct", "直连");
+
+        val isCdnMode: Boolean
+            get() = this == CDN || cdnPrefix != null
 
         companion object {
             fun fromKey(key: String?): GithubDataSource =
                 entries.find { it.key == key } ?: CDN
 
-            fun fromDisplayName(name: String?): GithubDataSource =
-                entries.find { it.displayName == name } ?: CDN
+            fun fromDisplayName(name: String?): GithubDataSource {
+                if (name == "CDN 加速") return CDN
+                return entries.find { it.displayName == name } ?: CDN
+            }
         }
     }
 

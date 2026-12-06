@@ -162,7 +162,7 @@ fun SettingsTab(
     var workerProxyUrl by remember { mutableStateOf("") }
     var tmdbProxyEnabled by remember { mutableStateOf(true) }
     var bangumiProxyEnabled by remember { mutableStateOf(true) }
-    var githubDataSource by remember { mutableStateOf("CDN 加速") }
+    var githubDataSource by remember { mutableStateOf("自动测速优选 (CDN)") }
     var showGithubDataSourceDialog by remember { mutableStateOf(false) }
     var dohEnabled by remember { mutableStateOf(AppDataService.isDohEnabled()) }
     var dohProvider by remember { mutableStateOf(AppDataService.getDohProvider()) }
@@ -426,7 +426,7 @@ fun SettingsTab(
                 )
                 SettingRow(
                     label = "GitHub 加速 (更新/下载)",
-                    value = githubDataSource.ifEmpty { "CDN 加速" },
+                    value = githubDataSource.ifEmpty { "自动测速优选 (CDN)" },
                     onClick = { showGithubDataSourceDialog = true },
                     modifier = Modifier.focusRequester(githubDataSourceFocusRequester)
                 )
