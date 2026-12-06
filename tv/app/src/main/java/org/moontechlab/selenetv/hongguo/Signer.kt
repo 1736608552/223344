@@ -657,7 +657,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         val osVer = values["os_version"] ?: "12"
         val devType = values["device_type"] ?: "PGT-AN10"
         val channel = values["channel"] ?: "vivo_8662_64"
-        val verName = values["version_name"] ?: "7.4.3.32"
+        val verName = values["version_name"] ?: VendorConstants.mobileV5VersionName
         val device = proto(
             f(1, 1L, "sint"),
             f(2, 2L, "sint"),
@@ -923,13 +923,12 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         "source", "from_video_id", "_rticket"
     )
 
-    private fun signPlaybackV5Keys(
+    fun signPlaybackV5Keys(
         base: String,
         values: Map<String, String>,
         body: ByteArray,
         orderedKeys: List<String>,
-    ): Request {
-        val stamp = clock()
+    ): Request {        val stamp = clock()
         val ts = (stamp / 1000).toInt()
         val bodyMd5 = digest("MD5", body)
         var query = ""

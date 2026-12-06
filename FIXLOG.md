@@ -1,5 +1,50 @@
 # LunaTV-Mobile 修复日记
 
+## v2.8.25 (2026-12-06)
+
+### TV / 车机端补齐红果修复：v2.8.24 只修了手机端，TV 与车机仍在用旧信封拿 3 集
+
+v2.8.24 把手机端（`android/`）红果链路切到了 7.4.5.32 / V5 签名，但 **TV 与车机走的是独立的 `tv/` 模块**（`standardTv` / `hisenseTv` / `standardCar` 三个 flavor 共用同一份 Kotlin），只同步了版本常量，取流逻辑没动，所以：
+
+```
+[短剧] video_detail 集数不完整 3/84，回落官网 SSR
+[短剧] 通道 1 官网 SSR 也拿不到全量 → 只能播前 3 集
+```
+
+**根因（与手机端同源，但 TV 侧三处各自独立）**
+
+1. `fetchEpisodeVidsFromApp` 调的是 `signer.sign(...)`，即 551 协议的 `X-Argus` / `X-Ladon` 旧信封（`branch==2`、`f21=312`、`v04.06.04-ml-android`）。12-02 起 `video_detail/v1` 只认 V5（`x-khronos` / `x-helios` / `x-medusa`、`f21=369`），旧信封回 `200 + 空包` 或只回前 3 集试看。
+2. 请求体是未压缩的 `{"series_id":"..."}`，且没有 `biz_param`。服务端按 gzip body 的 MD5 校验 `X-SS-STUB`，明文 body 直接被判异常客户端。
+3. `Signer.signPlaybackV5Keys` 是 `private`，resolver 根本调不到 V5 签名；`medusa()` 的 `version_name` 默认值还是 `7.4.3.32`，`MOBILE_V5_UA` 还停在 `73932`。
+
+**改法（4 个文件）**
+
+- `tv/.../Signer.kt`：`signPlaybackV5Keys` 由 `private` 放开为可调用；`medusa()` 的 `version_name` 兜底改为 `VendorConstants.mobileV5VersionName`（7.4.5.32），不再硬编码 `7.4.3.32`。
+- `tv/.../VendorConstants.kt`：`MOBILE_V5_UA`、`MOBILE_V5_RECOVERY_UA` 由 `73932` 升到 `74532`，与 `mobileV5VersionCode` 对齐。
+- `tv/.../HongguoStreamResolver.kt`：
+  - 新增 `videoDetailKeys`（20 字段 + `_rticket`，对齐官方 `AppEpisodeList`）、`gzipBytes()`、`signVideoDetail()`、`buildVideoDetailRequest()`。
+  - `fetchEpisodeVidsFromApp` 整体切到 V5：gzip body + `biz_param`（`caller_scene=single_col` / `source=4` / `video_id_type=1`）+ `Content-Encoding: gzip` + `User-Agent = mobileV5Ua`，并在空响应时打 `VIDEO_DETAIL_EMPTY` 诊断（带 HTTP 码与长度）。
+  - `doResolve` 的 `v1_` 混淆 vid 由 `IllegalArgumentException("Invalid vid")` 改为带 `VID_NON_NUMERIC` 诊断的可读异常，直接指出「需先经 video_detail 换数字 vid」。
+- `pubspec.yaml`：`2.8.24+20925` → `2.8.25+20926`（TV / 车机 / 手机共用该版本号）。
+
+**刻意不动的部分**
+
+- `executeSingleVideoModel`（`video_model/v1`）与弹幕 `comment/list` 仍走 `signPlayback` 551 旧信封，参数保持 `73532 / 7.3.5.32`。旧信封配 74532 会错位被拒，两套版本号必须各自自洽。
+- `DeviceRegister` 保持 `73532`：明文 JSON 注册（`log.snssdk.com`，无签名）只换 `device_id` / `install_id`，与播放版本解耦，升级无收益且有注册风控风险。
+- `VendorConstants.device` 保持 `73532`：它是 551 旧信封与注册身份块的数据源；V5 路径的 `version_code` 在 `signVideoDetail` 内显式写 `mobileV5VersionCode`，不依赖该块。
+
+**验证点（TV / 车机日志）**
+
+```
+VIDEO_DETAIL_OK video_detail 取到全剧分集: 84/84 (seriesId=7704504409945803801)
+```
+
+若仍异常，按诊断键定位：
+
+- `VIDEO_DETAIL_EMPTY HTTP=200 len=0` → `_rticket` 未签到 `branchClass==12`，需调 `signPlaybackV5Keys` 的循环上界。
+- `VIDEO_DETAIL_EMPTY HTTP=4xx` → `f21=369` 的 device block 与 `version_code` 不匹配，检查 `mobileV5Channel` / `mobileV5DeviceType`。
+- `VID_NON_NUMERIC` → `video_detail` 只回了 `v1_` token，说明 `video_list` 解析未取到数字 `vid`。
+
 ## v2.8.24 (2026-12-05)
 
 ### 红果短剧三通道全灭：分集接口换 video_detail、签名升 7.4.5.32 / V5、v1_ 混淆 vid 直接抛 require
