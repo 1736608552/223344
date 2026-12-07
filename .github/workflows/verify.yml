@@ -31,9 +31,13 @@ jobs:
 
       - run: flutter pub get
 
-      # errors 必须失败；info/warning 不阻断（存量代码注释里已有大量 lint 噪声）
-      - name: flutter analyze
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      # errors 必须失败；info/warning 不阻断（存量代码里已有大量 lint 噪声）。
+      # 只分析 lib/：plugins/video_player_android 下面有 example/pigeons/test
+      # 三类「不在 pubspec 依赖图里」的文件（flutter_driver / pigeon / mockito），
+      # 全仓 analyze 必然报一堆 uri_does_not_exist —— 那是上游插件自带的，
+      # 跟本项目改动无关，把它当成门禁会让这个 job 永远红。
+      - name: flutter analyze (lib only)
+        run: flutter analyze lib --no-fatal-infos --no-fatal-warnings
 
       - name: dart format 检查（只看本次新增/改动的文件）
         continue-on-error: true

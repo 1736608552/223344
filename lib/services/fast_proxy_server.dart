@@ -355,7 +355,9 @@ class FastProxyServer {
       req.response.headers
           .set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl');
       req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
-      req.response.add(body);
+      // HttpResponse.add 要的是 List<int>，不是 String。
+      //   不转码 analyze 直接报 argument_type_not_assignable（CI 已抓到过）。
+      req.response.add(utf8.encode(body));
       await req.response.close();
       return;
     }
@@ -381,8 +383,9 @@ class FastProxyServer {
         .set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl');
     req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     req.response.headers.set('access-control-allow-origin', '*');
-    req.response.add(rewritten);
-    stats.bytesServed += rewritten.length;
+    final outBytes = utf8.encode(rewritten);
+    req.response.add(outBytes);
+    stats.bytesServed += outBytes.length;
     await req.response.close();
   }
 
