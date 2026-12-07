@@ -73,6 +73,12 @@ jobs:
       - name: update tag source probe
         run: dart run tool/update_tag_probe.dart
 
+      # v2.9.5：播放身份基线。2.9.0 把固定夸克 UA 换成 fnv1a(host)%4 轮换，3/4 的源
+      #   会拿到非白名单身份 → WAF 拦 → m3u8 拿不到 → video_player 不抛错、只给空
+      #   时间轴 → 「黑屏 + 00:00 / 00:00」。默认身份必须逐字钉住 2.8.26 那一条。
+      - name: playback identity baseline probe
+        run: dart run tool/ua_baseline_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

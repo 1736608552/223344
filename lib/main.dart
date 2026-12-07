@@ -33,6 +33,14 @@ import 'package:luna_tv/services/version_service.dart';
 // v2.5.78: 启动时自动检查更新, 弹 UpdateDialog
 import 'package:luna_tv/widgets/update_dialog.dart';
 
+/// v2.9.5：手机端本地环回加速代理的总开关。
+///
+/// 默认 `false` —— 播放链路与 v2.8.26 完全一致（纯直连 + 固定夸克 UA）。
+/// 2.9.0~2.9.3 的代理链路在真实采集源上会导致「黑屏 + 00:00 / 00:00」，
+/// 用户对照实验已确认 2.8.26 无此问题。代码保留，便于随时置 `true` 复跑
+/// A/B（诊断面板里会显示代理端口与最近 40 条事件）。
+const bool kEnableLocalAccel = false;
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
@@ -51,33 +59,38 @@ void main() async {
   //   不传敏感信息, 用户主动配的源.
   HttpOverrides.global = _AllowBadCertsOverrides();
 
-  // v2.9.0: 启动本地环回加速代理。
-  //   咕噜咕噜（GuluGuluTV）那套「极速本地环回加速」的 Dart 版落地：
-  //     L1 127.0.0.1 代理（端口 0 由系统分配 + 随机 token 门禁）
-  //     L3 边下边推（首块即 flush，不等整片）
-  //     L4 多连接并发预取 + 32MB 内存 LRU（播一片、拉六片滚动窗口）
-  //     L5 播放列表全量重写（STREAM-INF / KEY / MAP / PART / PRELOAD-HINT）
-  //   v2.3.0 当初删掉的是「CF Worker + 优选 IP + 回环代理」三件套，
-  //   其中前两件依赖外部服务、确实该删；第三件（回环代理）是纯本地工程，
-  //   删掉它才是「手机端一直转圈、TV 端秒开」的根因。
-  //   短剧/红果/签名源由 ShortFormPolicy 判定后不走代理（见 shortform_policy.dart）。
-  //   await：bind 回环端口是毫秒级，不 await 会让首个播放入口拿到 null（静默退回直连）。
-  try {
-    await FastProxyServer.boot();
-    // v2.9.2：把代理层事件汇进播放日记。
-    //
-    //   出问题时用户能提供的线索只有「没速度」「黑屏 + 00:00 / 00:00」，
-    //   而根因可能在源站 403、m3u8 被 gzip、空清单、上游超时里的任意一个。
-    //   代理把每次 playlist/分片/密钥的结果都记进环形缓冲，这里接到 Diary，
-    //   播放器的「播放日志」面板就能直接看到是哪一跳断的。
-    FastProxyServer.instance?.logSink = DiaryService.add;
-    DiaryService.add(
-      '[FastProxy] listening 127.0.0.1:'
-      '${FastProxyServer.instance?.port}',
-    );
-  } catch (e) {
-    // 端口被占 / 系统限制时不阻断启动，只是退回直连（行为等同 v2.3.0）
-    DiaryService.add('[FastProxy] boot failed, fallback to direct: $e');
+  // ★ v2.9.5：本地环回加速代理默认**关闭**，播放链路回到 v2.8.26 的纯直连。
+  //
+  //   证据链：2.8.26 播放/速度均正常 → 2.9.0 引入 /m 代理后「直接播放没速度」
+  //   → 2.9.1~2.9.3 修了队头阻塞、gzip、签名 query、类型门禁 → 用户仍报
+  //   「黑屏 + 00:00 / 00:00」。代理这条链路在自建限速上游上能测出 9ms，
+  //   但在真实采集源上拿不到一份可播放的清单 —— 收益是实验室里的，
+  //   代价是整个源不可用。所以默认关掉，代码保留（诊断面板会显示
+  //   「未启动，当前为直连」），需要 A/B 时把 kEnableLocalAccel 置 true。
+  //
+  //   同时 2.9.0 的第二处回归也在这里恢复：UA 从「固定夸克」变成了
+  //   `fnv1a(host) % 4` 轮换，3/4 的源会拿到非白名单身份 → 被 WAF 拦 →
+  //   m3u8 拿不到 → video_player 不抛错，只给空时间轴（就是那张截图）。
+  if (kEnableLocalAccel) {
+    try {
+      await FastProxyServer.boot();
+      // v2.9.2：把代理层事件汇进播放日记。
+      //
+      //   出问题时用户能提供的线索只有「没速度」「黑屏 + 00:00 / 00:00」，
+      //   而根因可能在源站 403、m3u8 被 gzip、空清单、上游超时里的任意一个。
+      //   代理把每次 playlist/分片/密钥的结果都记进环形缓冲，这里接到 Diary，
+      //   播放器的「播放日志」面板就能直接看到是哪一跳断的。
+      FastProxyServer.instance?.logSink = DiaryService.add;
+      DiaryService.add(
+        '[FastProxy] listening 127.0.0.1:'
+        '${FastProxyServer.instance?.port}',
+      );
+    } catch (e) {
+      // 端口被占 / 系统限制时不阻断启动，只是退回直连（行为等同 v2.3.0）
+      DiaryService.add('[FastProxy] boot failed, fallback to direct: $e');
+    }
+  } else {
+    DiaryService.add('[FastProxy] 未启用（直连模式，与 v2.8.26 一致）');
   }
 
   // v2.2.0: ExoPlayer (AndroidX Media3) 是 AndroidX Java 库, 不需要

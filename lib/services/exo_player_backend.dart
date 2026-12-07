@@ -230,27 +230,32 @@ class ExoPlayerBackend implements PlayerBackend {
       return;
     }
 
-    final c = VideoPlayerController.networkUrl(
-      Uri.parse(playUrl),
-      httpHeaders: effectiveHeaders,
-      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+    // ★ v2.9.5：直连优先 + duration==0 自动回退原始地址。
+    //
+    //   2.8.26 是纯直连；2.9.0 把手机端改成「先进本地环回代理 /m」。用户
+    //   对照实验：2.8.26 正常、2.9.x 黑屏 00:00 → 代理在这条真实源上是净
+    //   负收益（自建限速上游能测出 9ms，真实源上却拿不到一份可播放清单）。
+    //   主路径已回到直连（main.dart 的 kEnableLocalAccel 默认 false）；
+    //   这里再加一道与开关无关的保险 —— 只要时间轴为空、而当前地址不是
+    //   用户原始地址，就用原始地址重建一次 controller。
+    VideoPlayerController c = await _createController(
+      playUrl,
+      effectiveHeaders,
+      originUrl: bestUrl,
     );
-    try {
-      await c.initialize();
-    } catch (e) {
-      // v2.9.2：失败时把代理层的最近事件一起落进日记。
-      //   「initialize 失败」这句话本身没有任何定位价值 ——
-      //   到底是源站 403、key 拿不到、m3u8 不是清单、还是上游超时，
-      //   全在代理日志里。不带上它，用户只能反馈「没速度」。
+    var fellBackToDirect = false;
+    if (c.value.duration <= Duration.zero && playUrl != url) {
       final proxy = FastProxyServer.instance;
-      DiaryService.add('[ExoPlayer] initialize($playUrl) err: $e'
-          '\n  proxied=${playUrl != bestUrl}'
+      DiaryService.add('[ExoPlayer] duration=0，回退原始地址重试'
+          '\n  from=$playUrl'
+          '\n  to=$url'
           '\n  --- proxy diag ---\n'
-          '${proxy?.recentLogText(limit: 24) ?? '(proxy not running)'}');
+          '${proxy?.recentLogText(limit: 20) ?? '(proxy not running)'}');
       try {
         await c.dispose();
       } catch (_) {}
-      rethrow;
+      c = await _createController(url, effectiveHeaders, originUrl: url);
+      fellBackToDirect = true;
     }
 
     // Superseded by a newer open() or disposed during initialize → abandon.
@@ -313,13 +318,15 @@ class ExoPlayerBackend implements PlayerBackend {
       DiaryService.add('[ExoPlayer] duration=0 → 黑屏 / 00:00:00'
           '\n  playUrl=$playUrl'
           '\n  proxied=${proxiedUrl != bestUrl}'
+          '\n  fellBackToDirect=$fellBackToDirect'
+          '\n  ua=${effectiveHeaders['User-Agent']}'
           '\n  size=${_width}x$_height'
           '\n  --- proxy diag ---\n'
           '${proxy?.recentLogText(limit: 20) ?? '(proxy not running)'}');
     } else {
       DiaryService.add('[ExoPlayer] open ok: '
           '${_duration.inMilliseconds}ms ${_width}x$_height '
-          'proxied=${proxiedUrl != bestUrl}');
+          'proxied=${proxiedUrl != bestUrl} fellBackToDirect=$fellBackToDirect');
     }
 
     _position = Duration.zero;
@@ -357,6 +364,42 @@ class ExoPlayerBackend implements PlayerBackend {
     } catch (e) {
       DiaryService.add('[ExoPlayer] play err: $e');
     }
+  }
+
+  /// 建 controller 并 initialize，失败时带上代理诊断再抛。
+  ///
+  /// 抽出来是因为 v2.9.5 要在同一次 open() 里准备**两次**尝试
+  /// （主路径 + duration==0 时的原始地址回退），失败日志必须两次都一致。
+  /// [originUrl] 只用于日志里判断「这次是否走了改写地址」。
+  Future<VideoPlayerController> _createController(
+    String playUrl,
+    Map<String, String> headers, {
+    required String originUrl,
+  }) async {
+    final c = VideoPlayerController.networkUrl(
+      Uri.parse(playUrl),
+      httpHeaders: headers,
+      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+    );
+    try {
+      await c.initialize();
+    } catch (e) {
+      // v2.9.2：失败时把代理层的最近事件一起落进日记。
+      //   「initialize 失败」这句话本身没有任何定位价值 ——
+      //   到底是源站 403、key 拿不到、m3u8 不是清单、还是上游超时，
+      //   全在代理日志里。不带上它，用户只能反馈「没速度」。
+      final proxy = FastProxyServer.instance;
+      DiaryService.add('[ExoPlayer] initialize($playUrl) err: $e'
+          '\n  proxied=${playUrl != originUrl}'
+          '\n  ua=${headers['User-Agent']}'
+          '\n  --- proxy diag ---\n'
+          '${proxy?.recentLogText(limit: 24) ?? '(proxy not running)'}');
+      try {
+        await c.dispose();
+      } catch (_) {}
+      rethrow;
+    }
+    return c;
   }
 
   @override

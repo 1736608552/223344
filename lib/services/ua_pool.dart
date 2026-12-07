@@ -98,15 +98,6 @@ class UaPool {
 
   // ---------------------------------------------------------------- 绑定
 
-  static int _fnv1a(String s) {
-    var h = 0x811c9dc5;
-    for (final c in s.codeUnits) {
-      h ^= c & 0xFFFF;
-      h = (h * 0x01000193) & 0xFFFFFFFF;
-    }
-    return h & 0x7FFFFFFF;
-  }
-
   static String hostOf(String url) {
     try {
       return (Uri.parse(url).host).toLowerCase();
@@ -134,8 +125,18 @@ class UaPool {
       }
       if (forced == desktop.id) return desktop;
     }
+    // ★ v2.9.5：默认身份回到夸克（= v2.8.26 硬编码的那一条）。
+    //
+    //   v2.9.0 改成 `whitelist[fnv1a(host) % 4]`，即同一批源里有 3/4 概率
+    //   拿到非夸克身份。用户实测分叉点正好在这：「2.8.26 能播、2.9.x 黑屏
+    //   00:00」。采集站的鉴权 / WAF 是按 **UA 白名单**放行的，夸克那条是
+    //   咕噜官方核心里跑通的身份；开局随机换一条，命中拦截就是拿不到 m3u8，
+    //   而 video_player 在 manifest 解析失败时**不抛异常**，只给空时间轴。
+    //
+    //   失败升级（reportFailure 连续 2 次）仍然能换身份 —— 保留升级能力，
+    //   只去掉「开局随机」这个不确定源。定位问题需要的是一致性，不是分布。
     if (h.isEmpty) return whitelist[0];
-    return whitelist[_fnv1a(h) % whitelist.length];
+    return whitelist[0];
   }
 
   static String uaForHost(String host) => entryForHost(host).ua;
@@ -260,14 +261,15 @@ class UaPool {
     final a2 = uaForHost('v6.ppqrrs.com');
     check('同 host 绑定稳定', a1 == a2);
 
-    // 2) 分布：不同 host 不应全落到同一个 UA
+    // 2) 默认身份：不同 host 必须**全部**落到夸克（v2.8.26 基线）
     final hosts = [
       'v6.ppqrrs.com', 'v6.adfg8.vip', 'yv14.qwe132456.cc',
       'hn.bfvvs.com', 'v.gsuus.com', 'api.guangsuapi.com',
       'v14.rstuuv.com', 'cdn.example.net',
     ];
     final seen = hosts.map(uaForHost).toSet();
-    check('host 分布覆盖 >=2 个身份 (实际 ${seen.length})', seen.length >= 2);
+    check('默认身份恒为夸克 (实际 ${seen.length} 种)', seen.length == 1);
+    check('默认身份 == v2.8.26 硬编码串', seen.first == whitelist[0].ua);
 
     // 3) 连续失败 2 次后升级
     final host = 'v6.ppqrrs.com';
