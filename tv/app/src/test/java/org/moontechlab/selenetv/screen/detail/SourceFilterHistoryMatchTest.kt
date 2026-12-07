@@ -77,8 +77,14 @@ class SourceFilterHistoryMatchTest {
 
     @Test
     fun `第一季标记仍然等价`() {
+        // 年份必须一致：matchesHistory 的年份校验优先于标题判据，
+        // 年份不同时提前返回 false，会掩盖真正要测的「第一季」等价规则。
         assertTrue(
-            SourceFilter.matchesHistory(result("海贼王真人版"), "海贼王(真人版) 第一季", "2023")
+            SourceFilter.matchesHistory(
+                result("海贼王真人版", "2023"),
+                "海贼王(真人版) 第一季",
+                "2023",
+            )
         )
     }
 
