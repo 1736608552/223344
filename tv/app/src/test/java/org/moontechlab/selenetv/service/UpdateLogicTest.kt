@@ -122,4 +122,47 @@ class UpdateLogicTest {
         assertEquals("hisense", rHisense?.first)
         assertEquals("https://example.com/tv-hisense.apk", rHisense?.second?.browserDownloadUrl)
     }
+
+    // ==================== v2.9.4：更新版本来源仲裁 ====================
+
+    @Test
+    fun extractsTagFromRedirectLocation() {
+        assertEquals(
+            "v2.9.2",
+            UpdateLogic.extractTagFromUrl("https://github.com/1736608552/LunaTV-Release/releases/tag/v2.9.2"),
+        )
+        assertEquals(
+            "v2.9.3",
+            UpdateLogic.extractTagFromUrl("https://ghfast.top/https://github.com/o/r/releases/tag/v2.9.3"),
+        )
+        assertNull(UpdateLogic.extractTagFromUrl(null))
+        assertNull(UpdateLogic.extractTagFromUrl("https://github.com/o/r/releases"))
+        // 导航链接不能被当成版本号
+        assertNull(UpdateLogic.extractTagFromUrl("https://github.com/o/r/releases/tag/latest"))
+    }
+
+    @Test
+    fun extractsTagFromHtmlPage() {
+        val html = """<html><body><a href="/1736608552/LunaTV-Release/releases/tag/v2.9.2">v2.9.2</a></body></html>"""
+        assertEquals("v2.9.2", UpdateLogic.extractTagFromHtml(html))
+        assertEquals("v2.9.2", UpdateLogic.extractTagFromHtml("href=\"/o/r/releases/tag/v2.9.2\""))
+        assertNull(UpdateLogic.extractTagFromHtml("no tag here"))
+        assertNull(UpdateLogic.extractTagFromHtml(null))
+    }
+
+    /**
+     * 事故复现：pubspec 已推到 2.9.3，但 GitHub 上只发布到 2.9.2。
+     * 必须以已发布的 v2.9.2 为准 —— 否则拼出来的 releases/download/v2.9.3/... 全是 404，
+     * 用户侧就是「提示能更新、点了装不上」。
+     */
+    @Test
+    fun publishedTagAlwaysWinsOverPubspecVersion() {
+        assertEquals("v2.9.2", UpdateLogic.pickVersionTag("v2.9.2", "2.9.3"))
+        assertEquals("v2.9.3", UpdateLogic.pickVersionTag(null, "2.9.3"))
+        assertEquals("v2.9.3", UpdateLogic.pickVersionTag("  ", "2.9.3"))
+        assertNull(UpdateLogic.pickVersionTag(null, null))
+        // 非版本 tag 不得穿过仲裁（探针把 latest 之类误捞回来时兜住）
+        assertEquals("v2.9.3", UpdateLogic.pickVersionTag("latest", "2.9.3"))
+        assertNull(UpdateLogic.pickVersionTag("latest", "not-a-version"))
+    }
 }

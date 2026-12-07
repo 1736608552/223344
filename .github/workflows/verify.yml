@@ -67,6 +67,12 @@ jobs:
       - name: proxy phone gate & relay probe
         run: dart run tool/proxy_phone_gate_probe.dart
 
+      # v2.9.4：更新检查拿 pubspec（代码版本）当已发布版本 —— tag 推上去到 Release 产出有
+      #   6~10 分钟窗口，期间拼出来的 download 地址全部 404，用户侧就是「提示能更新、装不上」。
+      #   这里是纯解析层回归：/releases/latest 的 302 Location / tag 页 HTML → tag。
+      - name: update tag source probe
+        run: dart run tool/update_tag_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest
@@ -95,3 +101,12 @@ jobs:
         run: |
           cd tv
           ./gradlew :app:compileStandardTvReleaseKotlin --stacktrace
+
+      # v2.9.4：更新链路是纯逻辑，必须用单测把「已发布 tag 压过 pubspec」这条硬规则钉住。
+      - name: Update logic unit tests (TV)
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:+UseG1GC"
+        run: |
+          cd tv
+          ./gradlew :app:testStandardTvDebugUnitTest \
+            --tests "org.moontechlab.selenetv.service.UpdateLogicTest" --stacktrace

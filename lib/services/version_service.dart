@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:luna_tv/services/diary_service.dart';
+import 'package:luna_tv/services/update_tag.dart';
 import 'package:luna_tv/services/user_data_service.dart';
 
 class VersionService {
@@ -274,9 +275,102 @@ class VersionService {
     return null;
   }
 
+  /// 探测 GitHub 上**真实存在**的最新 Release tag。
+  ///
+  /// `/releases/latest` 只在 Release 已发布时才 302，`Location` 里带 tag 页 —— 这是唯一不依赖
+  /// 第三方元数据的事实来源。部分加速线会直接 200 回 HTML，此时从正文里挖。
+  static Future<String?> _probePublishedTag(String? preferredPrefix) async {
+    final prefixes = <String>[
+      if (preferredPrefix != null) preferredPrefix,
+      '',
+      ...githubCdnPrefixes,
+    ].toSet().toList();
+
+    for (final prefix in prefixes) {
+      final url = '${prefix}https://github.com/1736608552/LunaTV-Release/releases/latest';
+      HttpClient? client;
+      try {
+        client = HttpClient()
+          ..connectionTimeout = const Duration(seconds: 4)
+          ..idleTimeout = const Duration(seconds: 4)
+          ..badCertificateCallback = (cert, host, port) => true;
+        final req = await client.getUrl(Uri.parse(url));
+        req.followRedirects = false;
+        req.headers.set(HttpHeaders.userAgentHeader, 'LunaTV');
+        req.headers.set(HttpHeaders.acceptHeader, 'text/html,application/xhtml+xml');
+        final resp = await req.close().timeout(const Duration(seconds: 6));
+
+        final fromLocation = extractReleaseTag(resp.headers.value(HttpHeaders.locationHeader));
+        if (fromLocation != null) {
+          DiaryService.add('[Version] 已发布 tag=$fromLocation（${prefix.isEmpty ? "直连" : prefix} 302）');
+          return fromLocation;
+        }
+
+        if (resp.statusCode == 200) {
+          final buffer = <int>[];
+          await for (final chunk in resp.timeout(const Duration(seconds: 4))) {
+            buffer.addAll(chunk);
+            if (buffer.length >= 262144) break;
+          }
+          final fromHtml = extractReleaseTag(utf8.decode(buffer, allowMalformed: true));
+          if (fromHtml != null) {
+            DiaryService.add('[Version] 已发布 tag=$fromHtml（${prefix.isEmpty ? "直连" : prefix} 页面）');
+            return fromHtml;
+          }
+        }
+      } catch (_) {
+        // 单条线路失败不影响后续线路
+      } finally {
+        client?.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  /// 读 changelogs.json 里对应 tag 的更新日志（取不到返回空串）。
+  static Future<String> _readChangelogFor(String tag, String currentVersion) async {
+    final version = _cleanVersion(tag);
+    final ranked = await rankUrlsByPing(_cdnChangelogMirrors);
+    for (final mirrorUrl in ranked) {
+      try {
+        final resp = await http.get(
+          Uri.parse(mirrorUrl),
+          headers: {'User-Agent': 'Mozilla/5.0 LunaTV/$currentVersion'},
+        ).timeout(const Duration(seconds: 3));
+        if (resp.statusCode == 200 && resp.body.startsWith('{')) {
+          final data = json.decode(resp.body) as Map<String, dynamic>;
+          final notes = (data['v$version'] as String?) ?? (data[version] as String?) ?? '';
+          if (notes.isNotEmpty) return notes;
+        }
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  /// 资产存在性校验：该 tag 下当前平台的包是否真的可下载（HEAD，跟随重定向）。
+  static Future<bool> _assetExists(String tag) async {
+    final version = _cleanVersion(tag);
+    final fileName = Platform.isWindows
+        ? 'LunaTV-PC-v$version-windows-x64.zip'
+        : Platform.isIOS
+            ? 'LunaTV-Mobile-v$version-unsigned.ipa'
+            : 'LunaTV-Mobile-v$version.apk';
+    final rawUrl = '$githubRepoUrl/releases/download/$tag/$fileName';
+    final candidates = <String>[for (final p in githubCdnPrefixes) '$p$rawUrl', rawUrl];
+    for (final u in candidates) {
+      try {
+        final resp = await http.head(
+          Uri.parse(u),
+          headers: const {'User-Agent': 'LunaTV'},
+        ).timeout(const Duration(seconds: 5));
+        if (resp.statusCode == 200 || resp.statusCode == 206) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   /// 获取当前平台的默认兜底下载文件名与加速 URL
-  static Map<String, String> _getFallbackDownloadInfo(String latestVersion) {
-    if (Platform.isWindows) {
+  static Map<String, String> _getFallbackDownloadInfo(String latestVersion) {    if (Platform.isWindows) {
       final fileName = 'LunaTV-PC-v$latestVersion-windows-x64.zip';
       final rawUrl = '$githubRepoUrl/releases/download/v$latestVersion/$fileName';
       return {
@@ -348,6 +442,33 @@ class VersionService {
   static Future<VersionInfo?> _checkViaCdnMirrors(String currentVersion) async {
     String latestVersion = '';
     final preferredPrefix = UserDataService.getPreferredGithubCdnPrefix();
+
+    // 2.0 事实来源优先：/releases/latest 只在 Release 真实存在时才 302。
+    //     pubspec.yaml 只是「代码版本」—— tag 推上去后 CI 还要构建 6~10 分钟才产出 Release，
+    //     窗口期内用 pubspec 拼出来的 download 地址必然 404，用户侧就是「提示能更新、点了装不上」。
+    var publishedTag = await _probePublishedTag(preferredPrefix);
+    if (publishedTag != null && !isNumericReleaseTag(publishedTag)) {
+      // `releases/tag/latest` 之类的导航链接会被正则捞到，必须再挡一道。
+      DiaryService.add('[Version] 忽略非版本 tag: $publishedTag');
+      publishedTag = null;
+    }
+    if (publishedTag != null) {
+      final publishedVersion = _cleanVersion(publishedTag);
+      if (!_isNewerVersion(currentVersion, publishedVersion)) return null;
+      final notes = await _readChangelogFor(publishedTag, currentVersion);
+      final fallback = _getFallbackDownloadInfo(publishedVersion);
+      DiaryService.add('[Version] CDN 通道命中已发布 $publishedTag');
+      return VersionInfo(
+        currentVersion: currentVersion,
+        latestVersion: publishedVersion,
+        releaseNotes:
+            notes.isNotEmpty ? notes : '发现全新版本 v$publishedVersion，点击下方按钮立即下载安装更新！',
+        downloadUrl: fallback['url'],
+        assetFileName: fallback['name'],
+        releasePageUrl: getReleaseUrl(publishedVersion),
+      );
+    }
+
     final ranked = await rankUrlsByPing(_cdnPubspecMirrors);
     final preferredRawPubspec = preferredPrefix != null
         ? '${preferredPrefix}https://raw.githubusercontent.com/1736608552/223344/main/pubspec.yaml'
@@ -381,6 +502,12 @@ class VersionService {
 
     if (latestVersion.isNotEmpty) {
       if (!_isNewerVersion(currentVersion, latestVersion)) return null;
+      // 降级路径：探测不到已发布 tag 时，pubspec 只能当候选，必须验证资产真的能取到，
+      // 否则宁可不提示更新（把「提示了装不上」变成「这次不提示」）。
+      if (!await _assetExists('v$latestVersion')) {
+        DiaryService.add('[Version] pubspec v$latestVersion 的资产不存在（Release 未发布），放弃候选');
+        return null;
+      }
 
       // 并发 Ping 测速更新日志镜像，匹配当前最新版本说明
       String notes = '';

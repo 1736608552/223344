@@ -116,6 +116,58 @@ object UpdateLogic {
         )
     }
 
+    /**
+     * 从 GitHub `/releases/latest` 的跳转地址里取出 tag —— 这是「该版本真的已发布」的唯一凭据。
+     *
+     * 例：
+     *   `https://github.com/o/r/releases/tag/v2.9.2`                     → `v2.9.2`
+     *   `https://ghfast.top/https://github.com/o/r/releases/tag/v2.9.2`  → `v2.9.2`
+     *
+     * 要点：`/releases/latest` 只在 Release **真实存在**时才 302，所以这个 tag 的资产必然可下载。
+     * 相比之下 pubspec.yaml 只是「代码版本」，tag 推上去后 CI 还要跑 6~10 分钟才产出 Release。
+     */
+    fun extractTagFromUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val m = Regex("""/releases/tag/([vV]?[0-9][0-9A-Za-z.+-]*)""").find(url) ?: return null
+        return m.groupValues[1].trimEnd('/').ifEmpty { null }
+    }
+
+    /**
+     * 从 GitHub tag 页 HTML 里取第一个 tag 链接。
+     * 部分加速线（gh-proxy.com）不返回 302，而是直接 200 回页面正文，此时只能从正文里挖。
+     */
+    fun extractTagFromHtml(html: String?): String? {
+        if (html.isNullOrBlank()) return null
+        val patterns = listOf(
+            """href=["'][^"']*?/releases/tag/([vV]?[0-9][0-9A-Za-z.+-]*)""",
+            """/releases/tag/([vV]?[0-9][0-9A-Za-z.+-]*)""",
+        )
+        for (p in patterns) {
+            val m = Regex(p).find(html) ?: continue
+            val tag = m.groupValues[1].trimEnd('/', '"', '\'')
+            if (tag.isNotEmpty()) return tag
+        }
+        return null
+    }
+
+    /**
+     * 版本号来源仲裁：**已发布 tag 永远压过 pubspec**。
+     *
+     * 真实事故：v2.9.2 tag 推送后 20 分钟内，pubspec 已是 2.9.3，但 v2.9.3 的 Release 尚未产出。
+     * CDN 分支拿 pubspec 拼出 `releases/download/v2.9.3/...` → 全量 404 → 用户侧表现是
+     * 「提示有新版本 / 点了下载一直失败 / 装不上」。这里把它收敛成一条硬规则：
+     *   - 探测到已发布 tag → 用它（资产必然存在）
+     *   - 探测不到 → 才允许拿 pubspec 当候选，且调用方必须再过一次资产存在性校验
+     */
+    fun pickVersionTag(publishedTag: String?, pubspecVersion: String?): String? {
+        publishedTag?.trim()
+            ?.takeIf { it.isNotEmpty() && parseVersion(it) != null }
+            ?.let { return it }
+        return pubspecVersion?.trim()
+            ?.takeIf { it.isNotEmpty() && parseVersion(it) != null }
+            ?.let { "v${it.removePrefix("v").removePrefix("V")}" }
+    }
+
     /** 「稍后」冷却时长：6 小时。 */
     const val COOLDOWN_MILLIS = 6L * 60 * 60 * 1000
 
