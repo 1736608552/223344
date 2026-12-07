@@ -20,7 +20,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'fast_proxy_server.dart';
+import '../lib/services/fast_proxy_server.dart';
 
 int _pass = 0;
 int _fail = 0;
