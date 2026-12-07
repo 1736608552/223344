@@ -62,6 +62,11 @@ jobs:
       - name: proxy gzip & signed-url probe
         run: dart run tool/proxy_gzip_probe.dart
 
+      # v2.9.3：手机侧漏了 TV 有的类型门禁 —— 直链媒体被当 m3u8 解析，
+      #   表现为「TV 能播、手机黑屏」。静态分析看不出来，只能靠行为断言。
+      - name: proxy phone gate & relay probe
+        run: dart run tool/proxy_phone_gate_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

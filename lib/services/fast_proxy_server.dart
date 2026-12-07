@@ -377,8 +377,43 @@ class FastProxyServer {
       return null;
     }
 
+    // ★ v2.9.3 类型门禁：只有「像 HLS 清单」的地址才归代理管。
+    //
+    //   这是手机端「TV 能放、手机放不了」的主因。TV 的 getProxyUrl 一直有这道
+    //   门禁（`.m3u8` / `/hls/` / `live=1`），手机侧漏了 —— 于是 mp4/flv/mkv
+    //   这类直链媒体也被包成 /m 交给播放列表解析器：
+    //      · 上游回给我的是几 MB 二进制，不是 #EXTM3U
+    //      · 旧实现直接 502（或挂死在上游读取里），播放器黑屏且不会重试
+    //      · 直连本可以正常播 —— 代理把一个能播的地址变没了
+    //   采集源里 mp4 直链占比不低，这条一命中就是整源不可用。
+    if (!_isPlaylistLike(original)) {
+      stats.exemptHits++;
+      // 记一条：起播诊断里「为什么没走代理」必须有答案，
+      // 否则又一次变成「用户只能说没速度」。
+      _log('非清单型地址，直连', detail: '$original');
+      return null;
+    }
+
     final passthrough = v.passthrough ? '&x=1' : '';
     return 'http://127.0.0.1:$port/m?t=$_token&u=${_b64(original)}$passthrough';
+  }
+
+  /// 与 TV 端 `FastStreamProxy.getProxyUrl` 逐条对齐的清单型判定。
+  ///
+  /// 命中任一即走代理：
+  ///   · 路径/查询里出现 `.m3u8` / `.m3u`（绝大多数采集源）
+  ///   · `/hls/`（部分 CDN 的目录风格）
+  ///   · `live=1`（直播标志位）
+  /// 其余一律直连 —— 直链媒体交给播放器自己处理，比代理更可靠。
+  static bool _isPlaylistLike(String url) {
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return false;
+    }
+    final lower = url.toLowerCase();
+    if (lower.contains('.m3u8') || lower.contains('.m3u')) return true;
+    if (lower.contains('/hls/')) return true;
+    if (lower.contains('live=1')) return true;
+    return false;
   }
 
   /// 分片直连地址（少数播放器需要手动喂分片时用）。
@@ -502,34 +537,105 @@ class FastProxyServer {
 
     // 播放列表走 meta 连接池：起播第一步，不能被正在下载的分片挤掉。
     final fetched = await _fetch(target, client: _metaClient);
-    final body = await _readAllText(fetched.resp);
-    if (body == null) {
+    final up = fetched.resp;
+
+    // 上游非 2xx：403/404 的 HTML 错误页绝不重写，原样透传交给播放器切源。
+    if (up.statusCode >= 400) {
+      await _relayError(req, up, target, 'playlist 上游');
+      return;
+    }
+
+    // ★ v2.9.3 决策式读取：先探前 8 字节，再决定「当清单重写」还是「当媒体中继」。
+    //
+    //   旧实现无论内容是什么都 `_readAllText` 全量读进来再判定，问题有两个：
+    //     1. 直链媒体（mp4/flv）被整份读进内存（几十 MB），白烧内存还慢；
+    //     2. 非 UTF-8 的二进制体在这条读取路径上会让请求端拿不到任何响应 ——
+    //        实测直接挂死，播放器一直转圈（这正是「手机黑屏、TV 正常」的形态）。
+    //   现在只探前 8 字节：是清单就继续按文本读；不是就切流式中继，字节原样过。
+    final it = StreamIterator<List<int>>(up);
+    final headChunks = <List<int>>[];
+    var headLen = 0;
+    var headTimedOut = false;
+    try {
+      // 拿到够判定的前缀就停，最多读到 8 字节
+      while (headLen < 8) {
+        final more = await it.moveNext().timeout(upstreamTimeout);
+        if (!more) break;
+        headChunks.add(it.current);
+        headLen += it.current.length;
+      }
+    } on TimeoutException {
+      // 上游握手成功却迟迟不发字节：交给中继路径处理，不要在判定阶段挂死。
+      headTimedOut = true;
+    }
+
+    var isPlaylist = false;
+    if (!headTimedOut) {
+      final probe = <int>[];
+      outer:
+      for (final chunk in headChunks) {
+        for (final b in chunk) {
+          probe.add(b);
+          if (probe.length >= 8) break outer;
+        }
+      }
+      isPlaylist = _looksLikeM3u8Head(probe);
+    }
+
+    final contentType = _typeOf(up, target);
+
+    if (!isPlaylist) {
+      // ---- 非清单：按媒体原样中继 ----
+      //   播放器拿到的是真字节，而不是 502；这对「以为自己是 m3u8 的 mp4 直链」
+      //   以及「源站把清单换成了错误页」两种情况都成立 —— 后者播放器会自己报错，
+      //   比我们伪造一份空清单更有价值。
+      stats.bytesUpstream += headLen;
+      _log('非 m3u8 内容，按媒体中继', level: 'warn', detail: '$target ct=$contentType');
+      await _relayBody(req, up, it, headChunks, contentType);
+      return;
+    }
+
+    // ---- 清单：把探针块与余下正文拼成完整文本 ----
+    final buf = BytesBuilder(copy: false);
+    for (final chunk in headChunks) {
+      buf.add(chunk);
+    }
+    var tooLarge = false;
+    try {
+      while (await it.moveNext().timeout(upstreamTimeout)) {
+        buf.add(it.current);
+        if (buf.length > 32 * 1024 * 1024) {
+          tooLarge = true;
+          break;
+        }
+      }
+    } on TimeoutException {
+      // 清单读到一半上游卡住：当成截断处理，绝不把半份清单交出去（会丢 ENDLIST）
+      tooLarge = true;
+    }
+    final bytes = buf.takeBytes();
+    if (tooLarge) {
       stats.errors++;
       _markFail();
-      _log('playlist 超过 32MB，拒绝重写', level: 'error', detail: '$target');
+      _log('playlist 读取超时/超限，拒绝重写', level: 'error', detail: '$target');
       req.response.statusCode = HttpStatus.badGateway;
       await req.response.close();
       return;
     }
-    stats.bytesUpstream += body.length;
+    stats.bytesUpstream += bytes.length;
     _markOk();
 
-    // ★ v2.9.2 内容校验：合法 m3u8 必须以 #EXTM3U 开头。
-    //
-    //   拿到的若不是（gzip 未解压 / 源站回了 HTML 错误页 / 登录墙 / 空响应），
-    //   **绝不能重写后交给播放器**。播放器收到一份「能解析但没有任何分片」的
-    //   清单后不会报错，只会渲染出一个空时间轴 —— 界面正是：
-    //       黑屏 + 00:00 / 00:00 + 暂停按钮可点
-    //   用户完全无从判断，日志里也什么都没有。这里改成 502 + 抓一段原文进日志。
-    var text = body;
+    var text = utf8.decode(bytes, allowMalformed: true);
     if (text.startsWith('\uFEFF')) text = text.substring(1); // 去 BOM
     final head = text.trimLeft();
     if (!head.startsWith('#EXTM3U')) {
+      // 探针通过却仍不是清单（极少数：前 8 字节是 #EXTM3U 但主体是垃圾）
       stats.errors++;
       _markFail();
       _lastBadPlaylist = head.length > 300 ? head.substring(0, 300) : head;
       _log(
         'playlist 不是 m3u8，拒绝重写',
+        level: 'warn',
         detail:
             '$target | 原文首段: '
             '${_lastBadPlaylist!.replaceAll('\n', r'\n')}',
@@ -544,6 +650,14 @@ class FastProxyServer {
     final base = fetched.finalUrl;
 
     if (passthrough) {
+      // ★ v2.9.3：直通也必须把 URI 变成绝对地址。
+      //
+      //   旧实现原样返回源站清单，而播放器解析相对 URI 的基准是**响应 URL**，
+      //   也就是 `http://127.0.0.1:<port>/m?...`。于是 `seg1.ts` 被解析成
+      //   `http://127.0.0.1:<port>/seg1.ts` —— 没有 token，代理回 403，
+      //   整集一个分片都取不到（黑屏 + 00:00 / 00:00）。
+      //   直通的本意是「分片不走代理，但地址要能直接打到源站」。
+      final absolutized = _absolutizePlaylist(text, base);
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.set(
         HttpHeaders.contentTypeHeader,
@@ -552,7 +666,7 @@ class FastProxyServer {
       req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       // HttpResponse.add 要的是 List<int>，不是 String。
       //   不转码 analyze 直接报 argument_type_not_assignable（CI 已抓到过）。
-      req.response.add(utf8.encode(text));
+      req.response.add(utf8.encode(absolutized));
       await req.response.close();
       return;
     }
@@ -701,6 +815,47 @@ class FastProxyServer {
     return 'http://127.0.0.1:$port/$route?t=$_token&g=$group&u=${_b64(abs.toString())}$i';
   }
 
+  /// 把清单里所有相对 URI 换成绝对地址，**但不再包代理**（直通模式用）。
+  ///
+  /// 只做 URI 绝对化这一个动作：`#EXT-X-KEY/MEDIA/MAP/PART` 的 `URI="..."` 与
+  /// 裸 URI 行都要处理，否则播放器会拿 `http://127.0.0.1:<port>/xxx` 去请求。
+  String _absolutizePlaylist(String text, Uri base) {
+    final out = StringBuffer();
+    final uriAttr = RegExp(r'URI="([^"]*)"');
+
+    String absolutize(String raw) {
+      final t = raw.trim();
+      if (t.isEmpty) return raw;
+      Uri abs;
+      try {
+        abs = _resolveKeepQuery(base, t);
+      } catch (_) {
+        return raw; // 单行非法：原样保留，不毁整份清单
+      }
+      if (abs.scheme != 'http' && abs.scheme != 'https') return raw;
+      return abs.toString();
+    }
+
+    for (final raw in const LineSplitter().convert(text)) {
+      if (raw.trim().isEmpty) {
+        out.writeln(raw);
+        continue;
+      }
+      if (raw.startsWith('#')) {
+        if (raw.contains('URI="')) {
+          out.writeln(
+            raw.replaceAllMapped(uriAttr, (m) => 'URI="${absolutize(m[1]!)}"'),
+          );
+        } else {
+          out.writeln(raw);
+        }
+        continue;
+      }
+      out.writeln(absolutize(raw));
+    }
+    return out.toString();
+  }
+
   List<String> _absoluteSegments(String text, Uri base) {
     final out = <String>[];
     for (final raw in const LineSplitter().convert(text)) {
@@ -844,6 +999,79 @@ class FastProxyServer {
 
   static String _typeOf(HttpClientResponse up, Uri target) =>
       up.headers.contentType?.mimeType ?? _guessType(target.path);
+
+  /// 前缀探针：跳过 UTF-8 BOM 与空白后是否等于 `#EXTM3U`。
+  ///
+  /// 只用来「决定这条请求按清单还是按媒体处理」，所以允许前缀不完整
+  /// （只读到 7 字节时拿已有字节比对）。
+  static bool _looksLikeM3u8Head(List<int> probe) {
+    var i = 0;
+    // UTF-8 BOM
+    if (probe.length >= 3 &&
+        probe[0] == 0xEF &&
+        probe[1] == 0xBB &&
+        probe[2] == 0xBF) {
+      i = 3;
+    }
+    const tag = '#EXTM3U';
+    while (i < probe.length &&
+        (probe[i] == 0x20 ||
+            probe[i] == 0x0A ||
+            probe[i] == 0x0D ||
+            probe[i] == 0x09)) {
+      i++;
+    }
+    if (i >= probe.length) return false; // 全是空白，交给中继
+    for (var k = 0; k < tag.length; k++) {
+      if (i + k >= probe.length) return true; // 前缀已匹配到结尾，先当清单读
+      if (probe[i + k] != tag.codeUnitAt(k)) return false;
+    }
+    return true;
+  }
+
+  /// 把上游正文原样中继给客户端（媒体，不是清单）。
+  ///
+  /// 与 [_streamThrough] 的区别只有一处：正文的前若干块已经被判定阶段读掉了，
+  /// 必须先写出去再继续拉，否则客户端会永久缺一个开头（mp4 头没了 = 无法解码）。
+  Future<void> _relayBody(
+    HttpRequest req,
+    HttpClientResponse up,
+    StreamIterator<List<int>> it,
+    List<List<int>> headChunks,
+    String contentType,
+  ) async {
+    final res = req.response;
+    res.statusCode = up.statusCode == HttpStatus.partialContent
+        ? HttpStatus.partialContent
+        : HttpStatus.ok;
+    res.headers.set(HttpHeaders.contentTypeHeader, contentType);
+    res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    res.headers.set('access-control-allow-origin', '*');
+    final cr = up.headers.value(HttpHeaders.contentRangeHeader);
+    if (cr != null) res.headers.set(HttpHeaders.contentRangeHeader, cr);
+
+    // 同 _streamThrough：不设 contentLength，中途断流时客户端能正常收尾。
+    final flusher = _Flusher(res);
+    try {
+      for (final chunk in headChunks) {
+        res.add(chunk);
+        stats.bytesServed += chunk.length;
+        if (!await flusher.push(chunk)) break;
+      }
+      while (await it.moveNext()) {
+        final chunk = it.current;
+        res.add(chunk);
+        stats.bytesServed += chunk.length;
+        if (!await flusher.push(chunk)) break;
+      }
+    } catch (e) {
+      stats.errors++;
+      _log('媒体中继中断', level: 'warn', detail: '$e');
+    }
+    try {
+      await res.close();
+    } catch (_) {}
+  }
 
   /// 上游非 2xx：把真实状态码 + 一小段响应体透传回播放器，并记一条 warn。
   ///
@@ -1035,27 +1263,6 @@ class FastProxyServer {
       return _Fetched(resp, cur);
     }
     throw StateError('redirect loop: $target');
-  }
-
-  /// 返回 null = 正文超过上限。
-  ///
-  /// 播放列表**绝不能截断后交给播放器**：长剧整季的 media playlist 可能上千片、
-  /// 超过 4MB，截断后 #EXT-X-ENDLIST 与后半段全丢，播放器表现为
-  /// 「只能播前几集」或直接解析失败。原实现用 4MB 上限且不判截断，
-  /// 就是这个形态的隐患。这里提高到 32MB 并把截断显式判定出来，
-  /// 由调用方返回 502，而不是给播放器一份残缺清单。
-  Future<String?> _readAllText(
-    HttpClientResponse resp, {
-    int limit = 32 * 1024 * 1024,
-  }) async {
-    final buf = BytesBuilder(copy: false);
-    // 上游半开连接（握手成功但一个字节都不发）会让这里永久挂住，
-    // 播放器就一直转圈。加 chunk 间隔超时是「没速度」的另一个止血点。
-    await for (final chunk in resp.timeout(upstreamTimeout)) {
-      buf.add(chunk);
-      if (buf.length > limit) return null;
-    }
-    return utf8.decode(buf.takeBytes(), allowMalformed: true);
   }
 
   Future<Uint8List> _readAllBytes(
