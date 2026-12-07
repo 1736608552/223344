@@ -53,22 +53,23 @@ class FastProxyStats {
   int cacheEntries = 0;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'playlist': playlistRequests,
-        'segment': segmentRequests,
-        'hit': cacheHits,
-        'miss': cacheMisses,
-        'hitRate':
-            (cacheHits + cacheMisses) == 0 ? 0.0 : cacheHits / (cacheHits + cacheMisses),
-        'outMB': bytesServed / 1048576,
-        'upMB': bytesUpstream / 1048576,
-        'savedMB': (bytesServed - bytesUpstream) / 1048576,
-        'prefetchTasks': prefetchTasks,
-        'prefetchMB': prefetchBytes / 1048576,
-        'exempt': exemptHits,
-        'errors': errors,
-        'cacheMB': cacheBytes / 1048576,
-        'cacheEntries': cacheEntries,
-      };
+    'playlist': playlistRequests,
+    'segment': segmentRequests,
+    'hit': cacheHits,
+    'miss': cacheMisses,
+    'hitRate': (cacheHits + cacheMisses) == 0
+        ? 0.0
+        : cacheHits / (cacheHits + cacheMisses),
+    'outMB': bytesServed / 1048576,
+    'upMB': bytesUpstream / 1048576,
+    'savedMB': (bytesServed - bytesUpstream) / 1048576,
+    'prefetchTasks': prefetchTasks,
+    'prefetchMB': prefetchBytes / 1048576,
+    'exempt': exemptHits,
+    'errors': errors,
+    'cacheMB': cacheBytes / 1048576,
+    'cacheEntries': cacheEntries,
+  };
 }
 
 class FastProxyServer {
@@ -117,15 +118,75 @@ class FastProxyServer {
   String _token = '';
   bool _running = false;
 
-  late final HttpClient _client = HttpClient()
+  // v2.9.1 —— 三个独立 HttpClient，这是「没速度」的根治点。
+  //
+  //   v2.9.0 只有一个 _client，且 maxConnectionsPerHost = 6。信号量虽然
+  //   分成了 play(6)/prefetch(3)，但底层连接池只有 6 条。三者共用时，
+  //   9 个在飞的请求抢 6 条 TCP，多出来的在 HttpClient 的 _connectionTarget
+  //   队列里等「前一个下载完」。Dart 的排队不区分优先级 —— 预取占住的那几条
+  //   连接要等整片下完（1-3MB）才释放，播放请求就干等，等满 upstreamTimeout
+  //   直接抛 TimeoutException → 500 → 播放器表现为「点了没反应 / 一直转圈」。
+  //
+  //   连接池是 per-HttpClient 的，所以隔离连接池才是真隔离。三套：
+  //     _playClient     6 条，只给播放器要的分片
+  //     _prefetchClient 3 条，只给后台预取（被拉黑/变慢也影响不到播放）
+  //     _metaClient     3 条，给 m3u8 / key（起播第一步，绝不能被分片挤掉）
+  late final HttpClient _playClient = HttpClient()
     ..maxConnectionsPerHost = playConcurrency
     ..autoUncompress = false
     ..connectionTimeout = const Duration(seconds: 5)
-    ..idleTimeout = const Duration(seconds: 30);
+    ..idleTimeout = const Duration(seconds: 60);
+
+  late final HttpClient _prefetchClient = HttpClient()
+    ..maxConnectionsPerHost = prefetchConcurrency
+    ..autoUncompress = false
+    ..connectionTimeout = const Duration(seconds: 5)
+    ..idleTimeout = const Duration(seconds: 60);
+
+  late final HttpClient _metaClient = HttpClient()
+    ..maxConnectionsPerHost = 3
+    ..autoUncompress = false
+    ..connectionTimeout = const Duration(seconds: 5)
+    ..idleTimeout = const Duration(seconds: 60);
 
   late final _SegCache _cache = _SegCache(cacheMaxBytes);
   late final _Sem _playSem = _Sem(playConcurrency);
   late final _Sem _prefetchSem = _Sem(prefetchConcurrency);
+
+  /// 正在预取中的 URL。没有它，每次播放命中都推进 6 片窗口，
+  /// 同一片会被反复入队 —— 6 个并发播放请求就是 36 次重复下载。
+  final Set<String> _prefetchInflight = <String>{};
+  int _prefetchQueued = 0;
+
+  // ---------------------------------------------------------------- 熔断
+  //
+  // v2.9.0 的教训：代理层一旦在当前机型/当前源上水土不服，用户拿到的
+  // 结果比 v2.8.26 的纯直连还差（「直接播放没速度」）。加速层永远只能是
+  // 增益项，不能成为新的故障点。所以连续失败达到阈值就整体降级：
+  // playlistUrlFor 返回 null → 后续全部直连，行为等同未接入代理。
+  static const int _failThreshold = 8;
+  int _consecutiveFailures = 0;
+  bool _degraded = false;
+
+  bool get degraded => _degraded;
+
+  void _markOk() {
+    _consecutiveFailures = 0;
+  }
+
+  void _markFail() {
+    _consecutiveFailures++;
+    if (_degraded || _consecutiveFailures < _failThreshold) return;
+    _degraded = true;
+    _cache.clear();
+    _groups.clear();
+    _prefetchInflight.clear();
+    _prefetchQueued = 0;
+    stderr.writeln(
+      '[FastProxy] $_consecutiveFailures consecutive failures '
+      '-> degraded to direct playback',
+    );
+  }
 
   final FastProxyStats stats = FastProxyStats();
 
@@ -150,10 +211,13 @@ class FastProxyServer {
     _server!.autoCompress = false; // 压缩会破坏 Range 语义
     _running = true;
 
-    _server!.listen(_onRequest, onError: (Object e) {
-      stats.errors++;
-      stderr.writeln('[FastProxy] server error: $e');
-    });
+    _server!.listen(
+      _onRequest,
+      onError: (Object e) {
+        stats.errors++;
+        stderr.writeln('[FastProxy] server error: $e');
+      },
+    );
 
     _instance = this;
     return port;
@@ -182,9 +246,11 @@ class FastProxyServer {
     );
     await s.start();
     _instance = s;
-    stderr.writeln('[FastProxy] listening 127.0.0.1:${s.port} '
-        'cache=${cacheMaxBytes ~/ (1024 * 1024)}MB '
-        'play=$playConcurrency prefetch=$prefetchConcurrency');
+    stderr.writeln(
+      '[FastProxy] listening 127.0.0.1:${s.port} '
+      'cache=${cacheMaxBytes ~/ (1024 * 1024)}MB '
+      'play=$playConcurrency prefetch=$prefetchConcurrency',
+    );
     return s;
   }
 
@@ -228,6 +294,8 @@ class FastProxyServer {
     String? sourceId,
   }) {
     if (!_running) return null;
+    // 已熔断：全部交还直连，不再制造新的故障面
+    if (_degraded) return null;
 
     final v = ShortFormPolicy.judge(
       url: original,
@@ -260,7 +328,16 @@ class FastProxyServer {
       if (path == '/__stats') {
         stats.cacheBytes = _cache.bytes;
         stats.cacheEntries = _cache.length;
-        await _json(req, stats.toJson());
+        await _json(req, <String, dynamic>{
+          ...stats.toJson(),
+          // v2.9.1 诊断位：
+          //   degraded=true  → 代理已熔断，当前走直连（不是代理在跑）
+          //   prefetchQueued → 预取队列深度，长期贴着上限说明窗口推得太猛
+          'degraded': _degraded,
+          'prefetchQueued': _prefetchQueued,
+          'prefetchInflight': _prefetchInflight.length,
+          'failStreak': _consecutiveFailures,
+        });
         return;
       }
 
@@ -287,8 +364,11 @@ class FastProxyServer {
 
       switch (path) {
         case '/m':
-          await _servePlaylist(req, target,
-              passthrough: req.uri.queryParameters['x'] == '1');
+          await _servePlaylist(
+            req,
+            target,
+            passthrough: req.uri.queryParameters['x'] == '1',
+          );
           break;
         case '/s':
           await _serveSegment(
@@ -307,6 +387,7 @@ class FastProxyServer {
       }
     } catch (e) {
       stats.errors++;
+      _markFail();
       try {
         req.response.statusCode = HttpStatus.internalServerError;
         await req.response.close();
@@ -335,16 +416,19 @@ class FastProxyServer {
       return;
     }
 
-    final fetched = await _fetch(target);
+    // 播放列表走 meta 连接池：起播第一步，不能被正在下载的分片挤掉。
+    final fetched = await _fetch(target, client: _metaClient);
     final body = await _readAllText(fetched.resp);
     if (body == null) {
       stats.errors++;
+      _markFail();
       stderr.writeln('[FastProxy] playlist >32MB, refuse to rewrite: $target');
       req.response.statusCode = HttpStatus.badGateway;
       await req.response.close();
       return;
     }
     stats.bytesUpstream += body.length;
+    _markOk();
 
     // 用最终 URL（跟随 302 之后）作为 base —— 这是播放列表重写的正确基准。
     // 用原始请求地址会在「源站 302 到另一台 CDN」时把相对路径解析到错误主机。
@@ -352,8 +436,10 @@ class FastProxyServer {
 
     if (passthrough) {
       req.response.statusCode = HttpStatus.ok;
-      req.response.headers
-          .set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl');
+      req.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/vnd.apple.mpegurl',
+      );
       req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       // HttpResponse.add 要的是 List<int>，不是 String。
       //   不转码 analyze 直接报 argument_type_not_assignable（CI 已抓到过）。
@@ -370,7 +456,9 @@ class FastProxyServer {
     // 分组表按「集」增长：一部 100 集的剧就是 100 条，每条存上千个 URL。
     // 不设上限的长会话（连续刷剧）会无界膨胀，这里只保留最近 48 组。
     if (_groups.length >= 48 && !_groups.containsKey(group)) {
-      final drop = _groups.keys.take(_groups.length - 47).toList(growable: false);
+      final drop = _groups.keys
+          .take(_groups.length - 47)
+          .toList(growable: false);
       for (final k in drop) {
         _groups.remove(k);
       }
@@ -379,8 +467,10 @@ class FastProxyServer {
     if (segs.isNotEmpty) _prefetch(segs);
 
     req.response.statusCode = HttpStatus.ok;
-    req.response.headers
-        .set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl');
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'application/vnd.apple.mpegurl',
+    );
     req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     req.response.headers.set('access-control-allow-origin', '*');
     final outBytes = utf8.encode(rewritten);
@@ -430,7 +520,8 @@ class FastProxyServer {
       // 只有「是分片」时才编号：variant 是清单地址，编号会污染预取队列。
       final line = raw.trim();
       final abs = base.resolve(line);
-      final isSeg = (abs.scheme == 'http' || abs.scheme == 'https') &&
+      final isSeg =
+          (abs.scheme == 'http' || abs.scheme == 'https') &&
           !abs.path.endsWith('.m3u8') &&
           !abs.path.endsWith('.m3u');
       out.writeln(_wrap(base, line, group, idx: isSeg ? segIdx++ : -1));
@@ -438,11 +529,19 @@ class FastProxyServer {
     return out.toString();
   }
 
-  String _wrap(Uri base, String raw, String group, {String? kind, int idx = -1}) {
+  String _wrap(
+    Uri base,
+    String raw,
+    String group, {
+    String? kind,
+    int idx = -1,
+  }) {
     if (raw.isEmpty) return raw;
     final abs = base.resolve(raw.trim());
-    if (abs.scheme != 'http' && abs.scheme != 'https') return raw; // data: / skd:
-    final route = kind ??
+    if (abs.scheme != 'http' && abs.scheme != 'https')
+      return raw; // data: / skd:
+    final route =
+        kind ??
         (abs.path.endsWith('.m3u8') || abs.path.endsWith('.m3u') ? 'm' : 's');
     final i = idx >= 0 ? '&i=$idx' : '';
     return 'http://127.0.0.1:$port/$route?t=$_token&g=$group&u=${_b64(abs.toString())}$i';
@@ -486,51 +585,96 @@ class FastProxyServer {
     stats.cacheMisses++;
 
     await _playSem.guard(() async {
-      final fetched = await _fetch(target);
+      // ★ v2.9.1：带 Range 且未命中时，原样回源 206 透传。
+      //
+      //   v2.9.0 会先读完整片再切片。seek 时播放器只要几十 KB 的头，
+      //   代理却下 12MB 全片，playSem 被占满整个下载周期，后面 5 个
+      //   真正的播放请求全在排队 —— 拖动进度条后「没速度」就是这么来的。
+      if (rangeHeader != null) {
+        final f = await _fetch(target, range: rangeHeader, client: _playClient);
+        await _streamThrough(req, f.resp, _typeOf(f.resp, target));
+        return;
+      }
+
+      final fetched = await _fetch(target, client: _playClient);
       final up = fetched.resp;
-      final ct = up.headers.contentType?.mimeType ?? _guessType(target.path);
+      final ct = _typeOf(up, target);
       final cl = up.contentLength;
 
-      // 可缓存条件：有明确长度，且不超过单分片上限。
-      // 长度未知（chunked）一律流式透传 —— 无法判定完整性，
-      // 宁可不缓存，也不要缓存一个截断版（TV 端就是这么花屏的）。
-      final cacheable = cl >= 0 && cl <= maxSegmentBytes;
-
-      if (!cacheable) {
-        final ranged = rangeHeader != null
-            ? await _fetch(target, range: rangeHeader)
-            : _Fetched(up, fetched.finalUrl);
-        await _streamThrough(req, ranged.resp, ct);
-        _prefetchAhead(group, idx);
+      // 长度未知（chunked）或超单分片上限 —— 纯透传，不入池。
+      // 宁可不缓存，也不要缓存一个无法判定完整性的截断版（TV 端就是这么花屏的）。
+      if (cl < 0 || cl > maxSegmentBytes) {
+        await _streamThrough(req, up, ct);
         return;
       }
 
-      final bytes = await _readAllBytes(up, limit: maxSegmentBytes);
-      stats.bytesUpstream += bytes.length;
+      // ★ v2.9.1：长度明确时改「边推边攒」。
+      //
+      //   v2.9.0 是 _readAllBytes 整片读完才 add —— 首片 TTFF 等于
+      //   整片下载时间，注释里写的「首块即推」根本没生效。这是手机端
+      //   起播比 TV 端慢一倍以上的直接原因。
+      //
+      //   现在：上游来一块就转一块，同时攒进 BytesBuilder；
+      //   攒够 cl 才入池（严格等于才算完整），否则丢弃。
+      final res = req.response;
+      res.statusCode = HttpStatus.ok;
+      res.headers.set(HttpHeaders.contentTypeHeader, ct);
+      res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      res.headers.set('access-control-allow-origin', '*');
+      // 刻意不设 contentLength → chunked。上游断流时 close() 能干净收尾，
+      // 播放器不会永久等待一个永远填不满的 Content-Length。
 
-      // ★ 入池条件：字节数必须严格等于声明的长度。
-      //   TV 端用 totalRead >= contentLength 判完整，但只存前 12MB，
-      //   结果是缓存了一个截断版，命中后 Content-Length 声明 12MB → 花屏。
-      if (bytes.length != cl) {
-        // 上游中途断流。不能把短包当完整分片交出去，否则解码器崩。
+      final buf = BytesBuilder(copy: false);
+      final flusher = _Flusher(res);
+      var sent = 0;
+      var broken = false;
+
+      try {
+        await for (final chunk in up.timeout(upstreamTimeout)) {
+          buf.add(chunk);
+          sent += chunk.length;
+          res.add(chunk);
+          stats.bytesServed += chunk.length;
+          if (!await flusher.push(chunk)) {
+            broken = true; // 客户端已断开
+            break;
+          }
+        }
+      } catch (e) {
         stats.errors++;
-        req.response.statusCode = HttpStatus.badGateway;
-        await req.response.close();
-        return;
+        broken = true;
       }
 
-      _cache.put(key, _CacheEntry(bytes, ct));
-      await _writeBytes(req, bytes, ct, rangeHeader);
+      stats.bytesUpstream += sent;
+
+      if (!broken && sent == cl) {
+        // 严格等于声明长度才入池
+        _cache.put(key, _CacheEntry(buf.takeBytes(), ct));
+        _markOk();
+      } else if (!broken) {
+        // 上游提前结束但连接没报错 —— 源站给了个短包，也算一次异常
+        stats.errors++;
+        _markFail();
+      } else {
+        _markFail();
+      }
+      try {
+        await res.close();
+      } catch (_) {}
     });
 
     // 播完这一片，立刻向后推窗口 —— 咕噜咕噜「播一片拉六片」的落点
     _prefetchAhead(group, idx);
   }
 
+  static String _typeOf(HttpClientResponse up, Uri target) =>
+      up.headers.contentType?.mimeType ?? _guessType(target.path);
+
   // ------------------------------------------------------------------ 密钥
 
   Future<void> _serveKey(HttpRequest req, Uri target) async {
-    final fetched = await _fetch(target);
+    // 密钥同样走 meta 池：key 拿不到，整条流一个字节都解不出来
+    final fetched = await _fetch(target, client: _metaClient);
     final bytes = await _readAllBytes(fetched.resp, limit: 256 * 1024);
     stats.bytesUpstream += bytes.length;
 
@@ -568,8 +712,10 @@ class FastProxyServer {
     } else {
       final slice = Uint8List.sublistView(body, r.start, r.end + 1);
       res.statusCode = HttpStatus.partialContent;
-      res.headers.set(HttpHeaders.contentRangeHeader,
-          'bytes ${r.start}-${r.end}/${body.length}');
+      res.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes ${r.start}-${r.end}/${body.length}',
+      );
       res.headers.contentLength = slice.length;
       res.add(slice);
       stats.bytesServed += slice.length;
@@ -586,8 +732,9 @@ class FastProxyServer {
 
     // 上游返回 206 就原样回 206，并把 Content-Range 透传
     final upStatus = up.statusCode;
-    res.statusCode =
-        upStatus == HttpStatus.partialContent ? HttpStatus.partialContent : HttpStatus.ok;
+    res.statusCode = upStatus == HttpStatus.partialContent
+        ? HttpStatus.partialContent
+        : HttpStatus.ok;
     res.headers.set(HttpHeaders.contentTypeHeader, contentType);
     res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
     res.headers.set('access-control-allow-origin', '*');
@@ -598,16 +745,25 @@ class FastProxyServer {
     // ★ 刻意不设 contentLength：
     //   设了就必须写满，否则客户端永久等待剩余字节。
     //   Dart 在未设长度时自动 chunked，中途断流播放器能拿到截断的完整响应。
+    //
+    // ★ v2.9.1：改成 32KB 节流 flush。
+    //   v2.9.0 是「每 chunk 一次 await res.flush()」，而上游 chunk 常见
+    //   4-8KB，一个 2MB 分片就是 250-500 次 flush 往返。flush 是异步的，
+    //   每次都要等 socket write 完成，吞吐直接腰斩 —— 这正是「透传分支
+    //   比直连还慢」的原因，也和文件头注释里写的 32KB 完全不符。
+    final flusher = _Flusher(res);
     try {
-      await for (final chunk in up) {
+      await for (final chunk in up.timeout(upstreamTimeout)) {
         res.add(chunk);
         stats.bytesServed += chunk.length;
-        await res.flush();
+        if (!await flusher.push(chunk)) break; // 客户端已断开，别再拉了
       }
     } catch (e) {
       stats.errors++;
     }
-    await res.close();
+    try {
+      await res.close();
+    } catch (_) {}
   }
 
   Future<void> _json(HttpRequest req, Map<String, dynamic> body) async {
@@ -622,10 +778,15 @@ class FastProxyServer {
 
   // ------------------------------------------------------------------ 上游
 
-  Future<_Fetched> _fetch(Uri target, {String? range}) async {
+  Future<_Fetched> _fetch(
+    Uri target, {
+    String? range,
+    HttpClient? client,
+  }) async {
+    final hc = client ?? _playClient;
     var cur = target;
     for (var hop = 0; hop < 6; hop++) {
-      final req = await _client.getUrl(cur);
+      final req = await hc.getUrl(cur);
       req.followRedirects = false;
       // 上游身份与播放器一致：UaPool 按 host 稳定绑定，测速/播放同一身份
       UaPool.headersFor(cur.toString()).forEach(req.headers.set);
@@ -657,16 +818,21 @@ class FastProxyServer {
     int limit = 32 * 1024 * 1024,
   }) async {
     final buf = BytesBuilder(copy: false);
-    await for (final chunk in resp) {
+    // 上游半开连接（握手成功但一个字节都不发）会让这里永久挂住，
+    // 播放器就一直转圈。加 chunk 间隔超时是「没速度」的另一个止血点。
+    await for (final chunk in resp.timeout(upstreamTimeout)) {
       buf.add(chunk);
       if (buf.length > limit) return null;
     }
     return utf8.decode(buf.takeBytes(), allowMalformed: true);
   }
 
-  Future<Uint8List> _readAllBytes(HttpClientResponse resp, {required int limit}) async {
+  Future<Uint8List> _readAllBytes(
+    HttpClientResponse resp, {
+    required int limit,
+  }) async {
     final buf = BytesBuilder(copy: false);
-    await for (final chunk in resp) {
+    await for (final chunk in resp.timeout(upstreamTimeout)) {
       buf.add(chunk);
       if (buf.length > limit) {
         // 超限：放弃剩余，交由调用方走流式路径
@@ -704,27 +870,49 @@ class FastProxyServer {
 
   void _prefetchRange(List<String> segs, int from, int toExclusive) {
     if (from >= toExclusive) return;
+
+    // v2.9.1：两条硬约束，缺一个就会「预取把播放挤死」。
+    //
+    //   ① in-flight 去重。v2.9.0 只查 _cache.has，不查「是否已在下载中」。
+    //      播放器每个分片请求都会触发一次推窗，6 个并发请求 = 同一片被
+    //      入队 6 次，_prefetchSem 队列堆到几十个，带宽全花在重复下载上。
+    //   ② 队列上限。预取的作用是「让下一片更快」，不是「把上行跑满」。
+    //      超过 并发数*3 就丢弃本次推窗 —— 播放器真来要时再回源。
+    final cap = prefetchConcurrency * 3;
+
     for (var i = from; i < toExclusive; i++) {
+      if (_prefetchQueued >= cap) return;
       final u = segs[i];
       if (_cache.has(u)) continue;
+      if (!_prefetchInflight.add(u)) continue; // 已在飞
+      _prefetchQueued++;
       stats.prefetchTasks++;
-      unawaited(_prefetchSem.guard(() async {
-        try {
-          final fetched = await _fetch(Uri.parse(u));
-          final cl = fetched.resp.contentLength;
-          if (cl > maxSegmentBytes) {
-            await fetched.resp.drain<void>(); // 超大不入池，避免堆爆
-            return;
+      unawaited(
+        _prefetchSem.guard(() async {
+          try {
+            // 独立的预取连接池：预取再慢也抢不走播放器的 6 条连接
+            final fetched = await _fetch(Uri.parse(u), client: _prefetchClient);
+            final cl = fetched.resp.contentLength;
+            if (cl > maxSegmentBytes) {
+              await fetched.resp.drain<void>(); // 超大不入池，避免堆爆
+              return;
+            }
+            final bytes = await _readAllBytes(
+              fetched.resp,
+              limit: maxSegmentBytes,
+            );
+            if (bytes.isEmpty) return;
+            if (cl >= 0 && bytes.length != cl) return; // 截断不入池
+            _cache.put(u, _CacheEntry(bytes, _guessType(Uri.parse(u).path)));
+            stats.prefetchBytes += bytes.length;
+          } catch (_) {
+            // 预取失败不影响播放：播放器会自己来要
+          } finally {
+            _prefetchInflight.remove(u);
+            _prefetchQueued--;
           }
-          final bytes = await _readAllBytes(fetched.resp, limit: maxSegmentBytes);
-          if (bytes.isEmpty) return;
-          if (cl >= 0 && bytes.length != cl) return; // 截断不入池
-          _cache.put(u, _CacheEntry(bytes, _guessType(Uri.parse(u).path)));
-          stats.prefetchBytes += bytes.length;
-        } catch (_) {
-          // 预取失败不影响播放：播放器会自己来要
-        }
-      }));
+        }),
+      );
     }
   }
 
@@ -765,6 +953,39 @@ class _Fetched {
   final HttpClientResponse resp;
   final Uri finalUrl;
   _Fetched(this.resp, this.finalUrl);
+}
+
+/// 32KB 节流 flush。
+///
+/// v2.9.0 的实际实现是「每 chunk 一次 await res.flush()」，而上游 chunk
+/// 常见 4-8KB：一个 2MB 分片就是 250-500 次 flush 往返，每次都等 socket
+/// write 回来，吞吐被自己的 await 拖死（文件头注释写的 32KB 从未生效）。
+/// 这里累积到 32KB 才推一次，首块仍然立刻可读（<32KB 的那次由 close 带出）。
+class _Flusher {
+  _Flusher(this.res);
+  final HttpResponse res;
+
+  /// 32KB 是「一次 socket write 能高效带走」的粒度，也是咕噜咕噜那套的取值。
+  static const int threshold = 32 * 1024;
+
+  int _acc = 0;
+  bool _first = true;
+
+  /// 返回 false 表示客户端已断开，调用方应停止拉取上游。
+  ///
+  /// 首块无条件 flush —— 起播 TTFF 全压在这一块上，不能等它凑满 32KB。
+  Future<bool> push(List<int> chunk) async {
+    _acc += chunk.length;
+    if (!_first && _acc < threshold) return true;
+    _first = false;
+    _acc = 0;
+    try {
+      await res.flush();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 
 class _CacheEntry {

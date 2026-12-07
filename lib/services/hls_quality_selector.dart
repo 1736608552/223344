@@ -31,7 +31,7 @@ class HlsQualitySelector {
   HlsQualitySelector._();
 
   /// 整个选档流程的总预算。超过就放弃，用原地址（绝不拖慢起播）。
-  static const Duration defaultBudget = Duration(milliseconds: 2500);
+  static const Duration defaultBudget = Duration(milliseconds: 1500);
 
   /// master → variant → (variant 可能又是 master) 最多跟两层。
   static const int _maxHops = 2;
@@ -98,8 +98,10 @@ class HlsQualitySelector {
     if (cached != null) return cached;
 
     try {
-      final picked = await _resolve(url, headers)
-          .timeout(budget ?? defaultBudget);
+      final picked = await _resolve(
+        url,
+        headers,
+      ).timeout(budget ?? defaultBudget);
       if (picked != null && picked.isNotEmpty && picked != url) {
         _cachePut(url, picked);
         DiaryService.add('[HlsQuality] 最高档 $url → $picked');
@@ -191,15 +193,21 @@ class HlsQualitySelector {
         r'RESOLUTION=(\d+)x(\d+)',
         caseSensitive: false,
       ).firstMatch(attrs);
-      final width = resMatch == null ? 0 : (int.tryParse(resMatch.group(1)!) ?? 0);
-      final height = resMatch == null ? 0 : (int.tryParse(resMatch.group(2)!) ?? 0);
+      final width = resMatch == null
+          ? 0
+          : (int.tryParse(resMatch.group(1)!) ?? 0);
+      final height = resMatch == null
+          ? 0
+          : (int.tryParse(resMatch.group(2)!) ?? 0);
 
       // 注意 `AVERAGE-BANDWIDTH=` 也含 `BANDWIDTH=`，用后顾断言排除掉。
       final bwMatch = RegExp(
         r'(?<![-A-Z])BANDWIDTH=(\d+)',
         caseSensitive: false,
       ).firstMatch(attrs);
-      final bandwidth = bwMatch == null ? 0 : (int.tryParse(bwMatch.group(1)!) ?? 0);
+      final bandwidth = bwMatch == null
+          ? 0
+          : (int.tryParse(bwMatch.group(1)!) ?? 0);
 
       String? uri;
       for (var j = i + 1; j < lines.length; j++) {
@@ -212,7 +220,8 @@ class HlsQualitySelector {
       if (uri == null || uri.isEmpty) continue;
 
       final area = width * height;
-      final better = area > bestArea ||
+      final better =
+          area > bestArea ||
           (area == bestArea &&
               (height > bestHeight ||
                   (height == bestHeight && bandwidth > bestBandwidth)));

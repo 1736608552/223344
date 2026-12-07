@@ -1,0 +1,278 @@
+// tool/proxy_smoke.dart
+//
+// FastProxyServer 端到端冒烟测试（纯 dart:io，不依赖 Flutter）。
+//
+//   dart run tool/proxy_smoke.dart
+//
+// 为什么必须用「限速上游」而不是本机回环直发
+// ---------------------------------------------------------------------------
+// 本机回环带宽太高，v2.9.0 那个「整片读完才推」的缺陷在 1MB 分片上只差
+// 几毫秒，测不出来。这里把上游限速到 ~800KB/s（32KB / 40ms），
+// 1.5MB 分片整片要 1.9s，而首块只要 40ms —— 两者差 40 倍，
+// 「首块即推是否真的生效」变成一条硬断言。
+//
+// 覆盖的回归点
+// ---------------------------------------------------------------------------
+//   1. TTFF：首字节必须远早于整片下载完成（v2.9.0 会失败）
+//   2. 缓存：同片第二次请求必须命中且字节完全一致
+//   3. Range：带 Range 的请求必须 206 + Content-Range，且只回对应切片
+//   4. 并发：8 路同时拉分片，在预取也在跑的情况下必须全部 200
+//      —— 这条对应「连接池被预取饿死」的修复
+//   5. 播放列表重写：分片必须全部指向 127.0.0.1，且带 &i= 下标
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../lib/services/fast_proxy_server.dart';
+
+const int _segBytes = 1536 * 1024; // 1.5MB
+const int _segCount = 8;
+const int _chunk = 32 * 1024;
+const Duration _chunkDelay = Duration(milliseconds: 40); // ~800KB/s
+
+int _passed = 0;
+int _failed = 0;
+
+void _check(String name, bool ok, [String extra = '']) {
+  if (ok) {
+    _passed++;
+    print('  PASS  $name${extra.isEmpty ? '' : '  ($extra)'}');
+  } else {
+    _failed++;
+    print('  FAIL  $name${extra.isEmpty ? '' : '  ($extra)'}');
+  }
+}
+
+/// 固定可复现的分片内容：第 i 片全部填充 (i+1)，方便校验切片位置。
+Uint8List _segBody(int i) =>
+    Uint8List(_segBytes)..fillRange(0, _segBytes, i + 1);
+
+Future<void> main() async {
+  // ---------------------------------------------------------------- 上游
+  final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  upstream.autoCompress = false;
+
+  final segs = List<Uint8List>.generate(_segCount, _segBody);
+
+  upstream.listen((req) async {
+    final p = req.uri.path;
+    final res = req.response;
+
+    if (p == '/index.m3u8') {
+      final b = StringBuffer()
+        ..writeln('#EXTM3U')
+        ..writeln('#EXT-X-VERSION:3')
+        ..writeln('#EXT-X-TARGETDURATION:6');
+      for (var i = 0; i < _segCount; i++) {
+        b
+          ..writeln('#EXTINF:6.0,')
+          ..writeln('seg$i.ts');
+      }
+      b.writeln('#EXT-X-ENDLIST');
+      final raw = utf8.encode(b.toString());
+      res.statusCode = 200;
+      res.headers.contentType = ContentType('application', 'vnd.apple.mpegurl');
+      res.headers.contentLength = raw.length;
+      res.add(raw);
+      await res.close();
+      return;
+    }
+
+    final m = RegExp(r'^/seg(\d+)\.ts$').firstMatch(p);
+    if (m == null) {
+      res.statusCode = 404;
+      await res.close();
+      return;
+    }
+    final i = int.parse(m[1]!);
+    final body = segs[i];
+
+    // Range 支持（seek 走这条）
+    final rh = req.headers.value(HttpHeaders.rangeHeader);
+    var start = 0;
+    var end = body.length - 1;
+    var partial = false;
+    if (rh != null) {
+      final rm = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(rh.trim());
+      if (rm != null) {
+        partial = true;
+        start = rm[1]!.isEmpty ? 0 : int.parse(rm[1]!);
+        end = rm[2]!.isEmpty ? body.length - 1 : int.parse(rm[2]!);
+        if (end >= body.length) end = body.length - 1;
+        res.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-$end/${body.length}',
+        );
+        res.statusCode = 206;
+      }
+    } else {
+      res.statusCode = 200;
+    }
+    res.headers.contentType = ContentType('video', 'mp2t');
+    res.headers.contentLength = end - start + 1;
+
+    // ★ 限速：分块发，块间 40ms
+    for (var off = start; off <= end; off += _chunk) {
+      final to = (off + _chunk - 1) > end ? end : (off + _chunk - 1);
+      res.add(Uint8List.sublistView(body, off, to + 1));
+      await res.flush();
+      await Future<void>.delayed(_chunkDelay);
+    }
+    await res.close();
+  });
+
+  final upBase = 'http://127.0.0.1:${upstream.port}';
+
+  // ------------------------------------------------ A. 纯播放路径（关预取）
+  // 关掉预取，才能把「播放自身的首字节延迟」单独量出来。
+  final pure = FastProxyServer(
+    preloadWindow: 0,
+    preloadAhead: 0,
+    prefetchConcurrency: 1,
+  );
+  await pure.start();
+  print('[smoke] proxy(A) 127.0.0.1:${pure.port}  上游 $upBase');
+
+  final playlistUrl = pure.playlistUrlFor('$upBase/index.m3u8');
+  _check('playlistUrlFor 非 null（未豁免）', playlistUrl != null);
+
+  final hc = HttpClient();
+
+  // ---- 1. 播放列表重写
+  final pr = await hc.getUrl(Uri.parse(playlistUrl!)).then((r) => r.close());
+  final pBody = await utf8.decodeStream(pr);
+  final segUrls = const LineSplitter()
+      .convert(pBody)
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty && !e.startsWith('#'))
+      .toList();
+
+  _check('播放列表 8 个分片全部重写', segUrls.length == _segCount, '${segUrls.length} 条');
+  _check(
+    '分片一律指向 127.0.0.1',
+    segUrls.every((u) => u.startsWith('http://127.0.0.1:${pure.port}/s?')),
+  );
+  _check(
+    '分片带 &i= 下标（滚动窗口依赖它）',
+    segUrls.every((u) => RegExp(r'[&?]i=\d+').hasMatch(u)),
+  );
+
+  // ---- 2. TTFF：首字节必须远早于整片
+  final sw = Stopwatch()..start();
+  final r0 = await hc.getUrl(Uri.parse(segUrls[0])).then((r) => r.close());
+  final chunks = <List<int>>[];
+  var ttff = -1;
+  await for (final c in r0.timeout(const Duration(seconds: 10))) {
+    if (ttff < 0) ttff = sw.elapsedMilliseconds;
+    chunks.add(c);
+  }
+  final firstByte = chunks.isEmpty ? <int>[] : chunks.first;
+
+  // 整片理论耗时 ≈ 48 块 * 40ms ≈ 1920ms；旧实现首字节≈整片
+  _check('首字节 < 500ms（首块即推生效）', ttff >= 0 && ttff < 500, '${ttff}ms');
+  _check('首块长度合理', firstByte.length <= _chunk + 1, '${firstByte.length}B');
+
+  // 确认总字节 = 声明长度
+  var total = chunks.fold<int>(0, (a, c) => a + c.length);
+  _check('整片字节数 == 1.5MB', total == _segBytes, '$total');
+  _check(
+    '响应为 chunked（未声明 Content-Length）',
+    r0.contentLength < 0,
+    '${r0.contentLength}',
+  );
+
+  // ---- 3. 缓存：第二次同片应瞬间返回且内容一致
+  final sw2 = Stopwatch()..start();
+  final r1 = await hc.getUrl(Uri.parse(segUrls[0])).then((r) => r.close());
+  final cached = await r1.expand((x) => x).toList();
+  final hitMs = sw2.elapsedMilliseconds;
+
+  _check('缓存命中 < 150ms', hitMs < 150, '${hitMs}ms');
+  _check('缓存字节一致', cached.length == _segBytes, '${cached.length}');
+  _check(
+    '缓存声明了 Content-Length（命中路径可整片给）',
+    r1.contentLength == _segBytes,
+    '${r1.contentLength}',
+  );
+
+  // ---- 4. Range 未命中 → 206 透传
+  final reqR = await hc.getUrl(Uri.parse(segUrls[3]));
+  reqR.headers.set(HttpHeaders.rangeHeader, 'bytes=0-65535');
+  final r2 = await reqR.close();
+  final ranged = await r2.expand((x) => x).toList();
+  _check('Range 未命中返回 206', r2.statusCode == 206, '${r2.statusCode}');
+  _check(
+    'Content-Range 正确',
+    r2.headers.value(HttpHeaders.contentRangeHeader) ==
+        'bytes 0-65535/$_segBytes',
+    '${r2.headers.value(HttpHeaders.contentRangeHeader)}',
+  );
+  _check('只回 64KB', ranged.length == 65536, '${ranged.length}');
+  _check('切片内容对应第 4 片', ranged.every((b) => b == 4));
+
+  // ---- 5. 命中后 Range → 本地切 206
+  final reqR2 = await hc.getUrl(Uri.parse(segUrls[0]));
+  reqR2.headers.set(HttpHeaders.rangeHeader, 'bytes=1000-1999');
+  final r3 = await reqR2.close();
+  final slice = await r3.expand((x) => x).toList();
+  _check('缓存命中 + Range 返回 206', r3.statusCode == 206, '${r3.statusCode}');
+  _check('本地切片 1000 字节', slice.length == 1000, '${slice.length}');
+
+  pure.stop();
+
+  // ------------------------------------------- B. 预取与播放争用（默认参数）
+  final busy = FastProxyServer();
+  await busy.start();
+  print('[smoke] proxy(B) 127.0.0.1:${busy.port}  预取开启，测争用');
+
+  final hb = HttpClient();
+  final burl = busy.playlistUrlFor('$upBase/index.m3u8')!;
+  final br = await hb.getUrl(Uri.parse(burl)).then((r) => r.close());
+  final bBody = await utf8.decodeStream(br);
+  final bUrls = const LineSplitter()
+      .convert(bBody)
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty && !e.startsWith('#'))
+      .toList();
+
+  // 8 路并发拉全部非缓存分片，同时后台预取在跑
+  final swB = Stopwatch()..start();
+  final results = await Future.wait(
+    bUrls.map((u) async {
+      final r = await hb.getUrl(Uri.parse(u)).then((x) => x.close());
+      var n = 0;
+      await for (final c in r) {
+        n += c.length;
+      }
+      return n;
+    }),
+  ).timeout(const Duration(seconds: 20));
+  final busyMs = swB.elapsedMilliseconds;
+
+  _check('8 路并发全部成功', results.length == _segCount, '${results.length}');
+  _check('每路字节完整', results.every((n) => n == _segBytes), results.join(','));
+  _check('并发完成 < 20s（无队头阻塞死锁）', busyMs < 20000, '${busyMs}ms');
+
+  // ---- 6. stats 自检
+  final sr = await hb
+      .getUrl(Uri.parse('http://127.0.0.1:${busy.port}/__stats'))
+      .then((r) => r.close());
+  final stats = jsonDecode(await utf8.decodeStream(sr)) as Map<String, dynamic>;
+  print('[smoke] stats = $stats');
+  _check('未熔断', stats['degraded'] == false, '${stats['degraded']}');
+  _check('errors 很少', (stats['errors'] as num) <= 2, '${stats['errors']}');
+  _check(
+    '预取确有产出',
+    (stats['prefetchMB'] as num) > 0,
+    '${stats['prefetchMB']}MB',
+  );
+
+  busy.stop();
+  await upstream.close(force: true);
+
+  print('');
+  print('passed=$_passed failed=$_failed');
+  exit(_failed == 0 ? 0 : 1);
+}

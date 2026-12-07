@@ -50,6 +50,13 @@ jobs:
             lib/services/exo_player_backend.dart \
             lib/main.dart
 
+      # v2.9.1 回归门禁：代理层的行为测试（TTFF / 缓存一致性 / Range / 并发争用）。
+      #   v2.9.0 的「播放没速度」静态分析完全看不出来 —— analyze 全绿、能编译、
+      #   能出包，但首字节要等整片下完。这类缺陷只能靠行为断言拦。
+      #   测试自带限速上游（1.5MB 分片 / 800KB/s），本机带宽再高也测得准。
+      - name: proxy smoke (behavior)
+        run: dart run tool/proxy_smoke.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest
