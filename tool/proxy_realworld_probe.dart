@@ -324,6 +324,35 @@ bool isAbsoluteHttp(String s) => s.startsWith('http://') || s.startsWith('https:
 
 bool looksLoopback(String s) => s.contains('127.0.0.1');
 
+/// 复刻 androidx.media3 `Util.inferContentTypeForUriAndMimeType(uri, null)`。
+///
+/// 这是 v2.9.8 那个真因的判据：video_player 建 `MediaItem.fromUri(url)` 时
+/// mimeType 是 null，ExoPlayer **只按 URI 最后一段的扩展名**决定媒体源类型。
+/// 没有 `.m3u8` 后缀 → 不是 HLS → ProgressiveMediaSource（当 mp4 解）→
+/// 一个分片都不会请求，`initialize()` 不抛异常也不返回，界面停在 00:00 / 00:00。
+///
+/// 探针里把这条判据显式化：只要代理入口或子清单的地址不是 HLS，断言即失败。
+/// 这比「正文是不是合法 m3u8」更靠前 —— 正文再合法，播放器也不会用 HLS 解析器。
+String inferContentType(String url) {
+  final segs = Uri.tryParse(url)?.pathSegments ?? const <String>[];
+  final last = segs.isEmpty ? '' : segs.last;
+  final dot = last.lastIndexOf('.');
+  final ext = dot <= 0 ? '' : last.substring(dot + 1).toLowerCase();
+  switch (ext) {
+    case 'm3u8':
+    case 'm3u':
+      return 'HLS';
+    case 'mp4':
+    case 'm4v':
+    case 'webm':
+    case 'mkv':
+    case 'ts':
+      return 'PROGRESSIVE';
+    default:
+      return 'OTHER';
+  }
+}
+
 // ---------------------------------------------------------------- 主流程
 
 Future<void> main() async {
@@ -345,6 +374,13 @@ Future<void> main() async {
   final proxied = proxy.playlistUrlFor(masterUrl);
   check('清单型地址被接管', proxied != null && looksLoopback(proxied),
       'proxied=$proxied');
+  // ★ v2.9.8 回归闸门：入口地址必须能被 ExoPlayer 推断成 HLS。
+  check('入口 URL 的后缀能让 ExoPlayer 判成 HLS',
+      proxied != null && inferContentType(proxied) == 'HLS',
+      'proxied=$proxied infer=${proxied == null ? '-' : inferContentType(proxied)}');
+  check('入口 URL 以 .m3u8 结尾',
+      proxied != null && Uri.parse(proxied).path.endsWith('.m3u8'),
+      'path=${proxied == null ? '-' : Uri.parse(proxied).path}');
   final mp4 = proxy.playlistUrlFor('${origin.base}/cdn2/movie.mp4?$kSig');
   check('mp4 直链不被接管（返回 null → 直连）', mp4 == null, 'got=$mp4');
 
@@ -354,11 +390,19 @@ Future<void> main() async {
   check('master 返回 200', rMaster.status == 200, 'status=${rMaster.status}');
   check('master 正文以 #EXTM3U 开头', rMaster.text.trimLeft().startsWith('#EXTM3U'),
       'head=${rMaster.text.length > 60 ? rMaster.text.substring(0, 60) : rMaster.text}');
+  // 清单长度已知就声明 —— 播放器不必依赖 chunked 结束块，少一个「读没读完」的歧义
+  check('master 响应声明了 Content-Length',
+      rMaster.header(HttpHeaders.contentLengthHeader) != null,
+      'cl=${rMaster.header(HttpHeaders.contentLengthHeader)}');
   final variants = bareUris(rMaster.text);
   check('master 解析出 2 个变体', variants.length == 2, 'count=${variants.length}');
   check('所有变体行都已绝对化/包装（无裸相对路径）',
       variants.every((v) => isAbsoluteHttp(v)),
       variants.join(' | '));
+  // 子清单也要能被判成 HLS：ABR 切档后拿到的是同一个形态，不能又掉回 mp4 解析
+  check('所有变体地址都能被推断成 HLS',
+      variants.every((v) => inferContentType(v) == 'HLS'),
+      variants.map((v) => Uri.parse(v).path).join(' | '));
 
   // ---- 3. 变体 1：没有 .m3u8 后缀 —— 必须仍然按「清单」处理
   stdout.writeln('\n[3] 变体 1（/v1/index，无 .m3u8 后缀）');

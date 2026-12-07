@@ -218,6 +218,9 @@ class ExoPlayerBackend implements PlayerBackend {
     final proxiedUrl =
         FastProxyServer.instance?.playlistUrlFor(bestUrl) ?? bestUrl;
     final playUrl = proxiedUrl;
+    // 「这次是否走了代理」：回退判据、超时判据都以它为准，
+    // 而不是看 playUrl 与原始 url 是否相等（选档后两者本来就不同）。
+    final isProxied = proxiedUrl != bestUrl;
 
     // 选档是一次网络请求，期间可能又有新的 open()（切集连点）把它顶掉，
     // 这里先做一次 generation 检查，避免白建一个 controller 再销毁。
@@ -245,6 +248,10 @@ class ExoPlayerBackend implements PlayerBackend {
         playUrl,
         effectiveHeaders,
         originUrl: bestUrl,
+        // ★ v2.9.8：只有走代理时才设挂起超时。
+        //   直连本来就可能是慢源（30s 才起播也是有的），不能因为慢就判死；
+        //   代理是「增益项」，10s 还没 prepare 完就该让位给直连。
+        hangTimeout: isProxied ? const Duration(seconds: 10) : null,
       );
     } catch (e) {
       if (playUrl == url) rethrow;
@@ -380,23 +387,71 @@ class ExoPlayerBackend implements PlayerBackend {
     }
   }
 
+  /// 与 `FastProxyServer._isPlaylistLike` 同一套判定口径（这里必须独立实现：
+  /// 播放后端不引代理的具体实现细节，只共用判定结论）。
+  static bool _looksLikeHls(String url) {
+    final u = url.toLowerCase();
+    return u.contains('.m3u8') ||
+        u.contains('.m3u') ||
+        u.contains('/hls/') ||
+        u.contains('live=1');
+  }
+
   /// 建 controller 并 initialize，失败时带上代理诊断再抛。
   ///
   /// 抽出来是因为 v2.9.5 要在同一次 open() 里准备**两次**尝试
   /// （主路径 + duration==0 时的原始地址回退），失败日志必须两次都一致。
   /// [originUrl] 只用于日志里判断「这次是否走了改写地址」。
+  ///
+  /// [hangTimeout] 是 v2.9.8 新增的第三道保险：`initialize()` 有第三种失败形态 ——
+  ///   **既不抛异常，也不返回**。此时 duration 判据永远等不到（代码根本走不到那），
+  ///   界面就永远停在 00:00 / 00:00，日记里一个字都没有。手机端 v2.9.0~v2.9.7
+  ///   被这个形态卡了整整 8 个版本（真因是清单地址没有 `.m3u8` 后缀，ExoPlayer
+  ///   把 HLS 当 mp4 解），所以这一道必须补上：超时即当失败，交给调用方回退直连。
   Future<VideoPlayerController> _createController(
     String playUrl,
     Map<String, String> headers, {
     required String originUrl,
+    Duration? hangTimeout,
   }) async {
     final c = VideoPlayerController.networkUrl(
       Uri.parse(playUrl),
+      // ★ v2.9.8：显式声明 HLS，不再让平台层「按 URI 后缀猜」。
+      //
+      //   内置的 video_player 插件 HttpVideoAsset.getMediaItem() 只有在
+      //   streamingFormat != UNKNOWN 时才 setMimeType(APPLICATION_M3U8)，而
+      //   networkUrl 的 formatHint 默认是 null → mimeType 为 null →
+      //   media3 退回 Util.inferContentTypeForUri（只看扩展名）。给出
+      //   VideoFormat.hls 后，这条路彻底不依赖 URL 形态 —— 双保险：
+      //     1) 代理入口带 .m3u8（playlistUrlFor）
+      //     2) 这里直接把类型钉死成 HLS
+      formatHint: (playUrl != originUrl || _looksLikeHls(playUrl))
+          ? VideoFormat.hls
+          : null,
       httpHeaders: headers,
       videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
     );
+    // 用局部 final 承接：类型提升在这里必须确定，否则 .timeout() 拿不到非空 Duration
+    final hang = hangTimeout;
     try {
-      await c.initialize();
+      if (hang == null) {
+        await c.initialize();
+      } else {
+        await c.initialize().timeout(hang);
+      }
+    } on TimeoutException {
+      final proxy = FastProxyServer.instance;
+      DiaryService.add('[ExoPlayer] initialize 挂起 ${hang!.inMilliseconds}ms：'
+          '不抛异常也不返回（黑屏 + 00:00 的第三种形态）'
+          '\n  playUrl=$playUrl'
+          '\n  proxied=${playUrl != originUrl}'
+          '\n  ua=${headers['User-Agent']}'
+          '\n  --- proxy diag ---\n'
+          '${proxy?.recentLogText(limit: 24) ?? '(proxy not running)'}');
+      try {
+        await c.dispose();
+      } catch (_) {}
+      throw TimeoutException('initialize 挂起', hang);
     } catch (e) {
       // v2.9.2：失败时把代理层的最近事件一起落进日记。
       //   「initialize 失败」这句话本身没有任何定位价值 ——

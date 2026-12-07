@@ -395,7 +395,37 @@ class FastProxyServer {
     }
 
     final passthrough = v.passthrough ? '&x=1' : '';
-    return 'http://127.0.0.1:$port/m?t=$_token&u=${_b64(original)}$passthrough';
+    // ★ v2.9.8：这条 URL 必须**以 .m3u8 结尾**，不是审美问题。
+    //
+    //   video_player 走 `MediaItem.fromUri(url)`，mimeType 为 null，
+    //   androidx.media3 的 DefaultMediaSourceFactory 于是调
+    //   Util.inferContentTypeForUriAndMimeType(uri, null) → inferContentTypeForUri：
+    //   **只看 URI 最后一段的扩展名**。`/m?t=...` 没有扩展名 → CONTENT_TYPE_OTHER
+    //   → ProgressiveMediaSource（当 mp4 解）。于是：
+    //     · 代理只收到「一次」清单请求（就是这次），播放器把它当 mp4 去嗅探
+    //     · 不会去要任何分片（HLS 解析器根本没被创建）
+    //     · initialize() 不抛异常也不返回 → 界面停在 00:00 / 00:00，日记空白
+    //   TV 端一直是好的，正因为它的代理地址写死为 `/playlist.m3u8?url=`，
+    //   扩展名天然存在（FastStreamProxy.getProxyUrl）。手机端从 v2.9.0 起
+    //   用的是 `/m?...`，这条链从第一天就不可能起播 —— 前面几轮补丁（连接池、
+    //   gzip、类型门禁）都打在这之后，所以怎么修都没用。
+    final proxiedUrl =
+        'http://127.0.0.1:$port/m.m3u8?t=$_token&u=${_b64(original)}$passthrough';
+    _log('代理入口', detail: proxiedUrl.length > 140
+        ? '${proxiedUrl.substring(0, 140)}…'
+        : proxiedUrl);
+    return proxiedUrl;
+  }
+
+  /// 把 `/m.m3u8`、`/m`、`/m/index.m3u8` 统一折叠成路由名 `/m`。
+  ///
+  /// 只取第一段、去掉扩展名：`/__diag`、`/health`、`/s`、`/k` 原样通过。
+  static String _routeOf(String path) {
+    if (path.isEmpty || path == '/') return path;
+    final first = path.substring(1).split('/').first;
+    if (first.isEmpty) return '/';
+    final dot = first.indexOf('.');
+    return dot > 0 ? '/${first.substring(0, dot)}' : '/$first';
   }
 
   /// 与 TV 端 `FastStreamProxy.getProxyUrl` 逐条对齐的清单型判定。
@@ -424,7 +454,10 @@ class FastProxyServer {
 
   Future<void> _onRequest(HttpRequest req) async {
     try {
-      final path = req.uri.path;
+      // ★ v2.9.8：入口路径带 `.m3u8` 后缀（见 playlistUrlFor），服务端按「第一段 +
+      //   去扩展名」折叠成路由名，`/m.m3u8` 与 `/m` 等价。这样既满足 ExoPlayer
+      //   的类型推断，又不用为后缀再写一套分支。
+      final path = _routeOf(req.uri.path);
 
       if (path == '/health') {
         await _json(req, <String, dynamic>{'ok': true, 'port': port});
@@ -658,6 +691,7 @@ class FastProxyServer {
       //   整集一个分片都取不到（黑屏 + 00:00 / 00:00）。
       //   直通的本意是「分片不走代理，但地址要能直接打到源站」。
       final absolutized = _absolutizePlaylist(text, base);
+      final absBytes = utf8.encode(absolutized);
       req.response.statusCode = HttpStatus.ok;
       req.response.headers.set(
         HttpHeaders.contentTypeHeader,
@@ -666,7 +700,8 @@ class FastProxyServer {
       req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       // HttpResponse.add 要的是 List<int>，不是 String。
       //   不转码 analyze 直接报 argument_type_not_assignable（CI 已抓到过）。
-      req.response.add(utf8.encode(absolutized));
+      req.response.headers.contentLength = absBytes.length;
+      req.response.add(absBytes);
       await req.response.close();
       return;
     }
@@ -689,13 +724,18 @@ class FastProxyServer {
     _groups[group] = segs;
     if (segs.isNotEmpty) _prefetch(segs);
 
-    // 起播诊断最关键的一条：源站给了几片、耗时多少。
+    final outBytes = utf8.encode(rewritten);
+
+    // 起播诊断最关键的一条：源站给了几片、耗时多少、写出多少字节。
     //   片数 0 = 空清单（播放器会 00:00/00:00 黑屏，正是用户反馈的形态）；
     //   耗时 > 3000ms = 源站/CDN 慢，与代理无关，别白折腾代理参数。
+    //   v2.9.8 补上 out= 字节数：清单「发出去了但一个分片都没被要」时，
+    //   这一条能把「上游拿到 0 片」和「下游根本没解析」区分开。
     _log(
       'playlist 重写完成 ${segs.length} 片',
       level: segs.isEmpty ? 'warn' : 'info',
-      detail: '${base.host}${base.path} ${sw.elapsedMilliseconds}ms',
+      detail: '${base.host}${base.path} ${sw.elapsedMilliseconds}ms '
+          'out=${outBytes.length}B',
     );
 
     req.response.statusCode = HttpStatus.ok;
@@ -705,7 +745,9 @@ class FastProxyServer {
     );
     req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
     req.response.headers.set('access-control-allow-origin', '*');
-    final outBytes = utf8.encode(rewritten);
+    // 清单长度已知，直接声明 Content-Length：播放器无须依赖 chunked 的结束块，
+    // 少一个「到底有没有读完」的歧义点。
+    req.response.headers.contentLength = outBytes.length;
     req.response.add(outBytes);
     stats.bytesServed += outBytes.length;
     await req.response.close();
@@ -830,8 +872,12 @@ class FastProxyServer {
                 abs.path.toLowerCase().endsWith('.m3u')
             ? 'm'
             : 's');
+    // ★ v2.9.8：清单路由一律带 `.m3u8` 后缀。
+    //   子清单（master 的 variant）虽然由 HLS 解析器自己拉、不靠后缀判类型，
+    //   但保持同一种形态能避免「ABR 切档后拿到无后缀地址又被当 mp4」的第二条坑。
+    final suffix = route == 'm' ? '.m3u8' : '';
     final i = idx >= 0 ? '&i=$idx' : '';
-    return 'http://127.0.0.1:$port/$route?t=$_token&g=$group&u=${_b64(abs.toString())}$i';
+    return 'http://127.0.0.1:$port/$route$suffix?t=$_token&g=$group&u=${_b64(abs.toString())}$i';
   }
 
   /// 把清单里所有相对 URI 换成绝对地址，**但不再包代理**（直通模式用）。
