@@ -67,18 +67,13 @@ object FastStreamProxy {
         Thread(r, "FastStreamProxy-Client").apply { isDaemon = true }
     }
 
-    // 解密自咕噜咕噜官方核心库的白名单 UA 伪装库（华为、夸克、小米主流安卓内核，突破采集站 QoS 恶意限速）
-    private val WHITELIST_USER_AGENTS = arrayOf(
-        "Mozilla/5.0 (Linux; Android 14; 22081212C Build/UP1A.231005.007); AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.260 Mobile Safari/537.36 Quark/7.4.3.700",
-        "Mozilla/5.0 (Linux; Android 12; JY-960 Build/SP1.210811.001) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/88.0.4324.93 HuaweiBrowser/12.0.1.302 Mobile Safari/537.36",
-        "Mozilla/5.0 (Linux; Android 13; 23049RAD8C Build/TKQ1.221114.001) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36",
-        "Mozilla/5.0 (Linux; Android 12; HarmonyOS; NOH-AN00) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/99.0.4844.88 Mobile Safari/537.36"
-    )
-    private val mUaRandom = SecureRandom()
-
-    private fun getRandomWhitelistUa(): String {
-        return WHITELIST_USER_AGENTS[mUaRandom.nextInt(WHITELIST_USER_AGENTS.size)]
-    }
+    // ★ v2.9.6：删掉随机 UA。
+    //
+    //   2.9.0 建了 UaPool（按 host 稳定绑定身份），注释里也写了要删这三行，
+    //   但实际漏做 —— 代理拉清单/拉分片仍在走 SecureRandom 随机取。
+    //   后果比「哈希选错」更差：同一集的 400 个分片可能轮换 4 个身份，
+    //   源站会把「同一连接/同一 IP 的 UA 突变」当异常打分，表现为偶发 403、
+    //   偶发卡顿。现在两处统一走 UaPool.headers()（默认夸克）。
 
     private var mServerSocket: ServerSocket? = null
     @Volatile
@@ -432,10 +427,12 @@ object FastStreamProxy {
                 conn.readTimeout = 8000
                 conn.instanceFollowRedirects = false
 
-                // 注入解密自咕噜咕噜官方库的白名单 UA 伪装，突破防盗链与 QoS 恶意限速
-                conn.setRequestProperty("User-Agent", getRandomWhitelistUa())
-                conn.setRequestProperty("Referer", "${url.protocol}://${url.host}/")
-                conn.setRequestProperty("Accept", "*/*")
+                // v2.9.6：身份统一走 UaPool（按 host 稳定绑定，默认夸克）。
+                //   用 for 而不是 forEach —— lambda 捕获可变 conn 会让后续的
+                //   `conn.responseCode` 失去 smart cast，编译不过。
+                for ((k, v) in UaPool.headers(url.toString())) {
+                    conn.setRequestProperty(k, v)
+                }
                 conn.setRequestProperty("Connection", "keep-alive")
 
                 val code = conn.responseCode
@@ -590,9 +587,10 @@ object FastStreamProxy {
                 conn.readTimeout = timeout * 2
                 conn.instanceFollowRedirects = false
 
-                // 统一注入白名单 UA 伪装库
-                conn.setRequestProperty("User-Agent", getRandomWhitelistUa())
-                conn.setRequestProperty("Referer", "${url.protocol}://${url.host}/")
+                // v2.9.6：统一走 UaPool（同一 host 永远同一身份）
+                UaPool.headers(url.toString()).forEach { (k, v) ->
+                    conn.setRequestProperty(k, v)
+                }
                 conn.setRequestProperty("Connection", "keep-alive")
 
                 val code = conn.responseCode
