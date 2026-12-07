@@ -100,8 +100,12 @@ void main() {
       doubanId: '66666',
     );
     _check('A1. 21 源全给，不能只剩 3', picked.length == 21, '${picked.length}');
-    _check('A2. 三条全等源都在', _sources(picked).containsAll(
-        ['jsonplayer_jx', 'ucyy_acc', 'bf_line']), '${picked.length}');
+    _check(
+        'A2. 三条全等源都在',
+        _sources(picked)
+            .toSet()
+            .containsAll(['jsonplayer_jx', 'ucyy_acc', 'bf_line']),
+        '${picked.length}');
   }
 
   _log('== B. 采集站没填 douban_id（历史 / 部分源）==');
