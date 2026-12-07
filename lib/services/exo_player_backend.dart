@@ -230,21 +230,35 @@ class ExoPlayerBackend implements PlayerBackend {
       return;
     }
 
-    // ★ v2.9.5：直连优先 + duration==0 自动回退原始地址。
+    // ★ v2.9.7：代理重新启用，但「代理失败也不影响能播」是硬约束。
     //
-    //   2.8.26 是纯直连；2.9.0 把手机端改成「先进本地环回代理 /m」。用户
-    //   对照实验：2.8.26 正常、2.9.x 黑屏 00:00 → 代理在这条真实源上是净
-    //   负收益（自建限速上游能测出 9ms，真实源上却拿不到一份可播放清单）。
-    //   主路径已回到直连（main.dart 的 kEnableLocalAccel 默认 false）；
-    //   这里再加一道与开关无关的保险 —— 只要时间轴为空、而当前地址不是
-    //   用户原始地址，就用原始地址重建一次 controller。
-    VideoPlayerController c = await _createController(
-      playUrl,
-      effectiveHeaders,
-      originUrl: bestUrl,
-    );
+    //   v2.9.5 为了先恢复播放把代理关了；v2.9.7 修掉了代理里真正的缺陷
+    //   （无后缀变体被当分片 → gzip 乱码交给播放器），重新打开。
+    //   为了不再让「代理出问题 = 黑屏」，这里做两道保险：
+    //     1) initialize 抛异常 → 用原始地址重建一次（异常分支，v2.9.5 没有）
+    //     2) initialize 成功但时间轴为空 → 同样回退（v2.9.5 已有）
+    //   两者都只在「当前地址不是用户原始地址」时触发，直连路径零成本。
+    late VideoPlayerController c;
     var fellBackToDirect = false;
-    if (c.value.duration <= Duration.zero && playUrl != url) {
+    try {
+      c = await _createController(
+        playUrl,
+        effectiveHeaders,
+        originUrl: bestUrl,
+      );
+    } catch (e) {
+      if (playUrl == url) rethrow;
+      final proxy = FastProxyServer.instance;
+      DiaryService.add('[ExoPlayer] initialize 失败，回退原始地址重试'
+          '\n  err=$e'
+          '\n  from=$playUrl'
+          '\n  to=$url'
+          '\n  --- proxy diag ---\n'
+          '${proxy?.recentLogText(limit: 24) ?? '(proxy not running)'}');
+      c = await _createController(url, effectiveHeaders, originUrl: url);
+      fellBackToDirect = true;
+    }
+    if (!fellBackToDirect && c.value.duration <= Duration.zero && playUrl != url) {
       final proxy = FastProxyServer.instance;
       DiaryService.add('[ExoPlayer] duration=0，回退原始地址重试'
           '\n  from=$playUrl'

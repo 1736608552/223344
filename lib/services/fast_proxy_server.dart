@@ -716,6 +716,18 @@ class FastProxyServer {
     final out = StringBuffer();
     final uriAttr = RegExp(r'URI="([^"]*)"');
 
+    // ★ v2.9.7：master 清单里**每一条裸 URI 都是子清单**，与后缀无关。
+    //
+    //   旧实现按「路径是否以 .m3u8 结尾」决定路由，于是 `/v1/index` 这种
+    //   没有后缀的清晰度变体被当成**分片**（route=s）：
+    //      · 子清单被 _playClient 拉到（autoUncompress=false），gzip 字节原样推给播放器
+    //      · 播放器解析 HLS 失败，且 ExoPlayer 对这种失败不抛异常
+    //      · 界面就是黑屏 + 00:00 / 00:00，日志里什么都没有
+    //   国内采集源大量使用 `/v1/index`、`/1080p/index` 这类无后缀路径，
+    //   这条命中一次就是整集不可播 —— 与用户反馈的形态完全一致。
+    final isMaster =
+        text.contains('#EXT-X-STREAM-INF') || text.contains('#EXT-X-MEDIA');
+
     // 分片在清单里的序号。滚动预取窗口靠它定位「当前播到第几片」——
     // 咕噜咕噜那套「每播一片再拉后 6 片」全靠这个下标，没有它就退化成
     // 「只在起播时预取一次」，播到第 7 片之后全部回源，转圈照旧。
@@ -739,9 +751,10 @@ class FastProxyServer {
           );
         } else if (line.contains('URI="')) {
           // MEDIA / I-FRAME-STREAM-INF / PART / PRELOAD-HINT / RENDITION-REPORT / MAP
+          //   master 里的 MEDIA/I-FRAME 指向的也是子清单，必须走 /m
           line = line.replaceAllMapped(
             uriAttr,
-            (m) => 'URI="${_wrap(base, m[1]!, group)}"',
+            (m) => 'URI="${_wrap(base, m[1]!, group, kind: isMaster ? 'm' : null)}"',
           );
         }
         out.writeln(line);
@@ -749,7 +762,8 @@ class FastProxyServer {
       }
 
       // 裸 URI 行：master 的 variant 或 media playlist 的分片。
-      // 只有「是分片」时才编号：variant 是清单地址，编号会污染预取队列。
+      //   只有「是分片」时才编号：variant 是清单地址，编号会污染预取队列。
+      //   master 里一律按子清单处理（见上面 isMaster 的注释）。
       final line = raw.trim();
       Uri abs;
       try {
@@ -759,11 +773,13 @@ class FastProxyServer {
         out.writeln(line);
         continue;
       }
-      final isSeg =
-          (abs.scheme == 'http' || abs.scheme == 'https') &&
-          !abs.path.endsWith('.m3u8') &&
-          !abs.path.endsWith('.m3u');
-      out.writeln(_wrap(base, line, group, idx: isSeg ? segIdx++ : -1));
+      final p = abs.path.toLowerCase();
+      final isChildPlaylist = isMaster || p.endsWith('.m3u8') || p.endsWith('.m3u');
+      out.writeln(
+        isChildPlaylist
+            ? _wrap(base, line, group, kind: 'm')
+            : _wrap(base, line, group, idx: segIdx++),
+      );
     }
     return out.toString();
   }
@@ -810,7 +826,10 @@ class FastProxyServer {
     }
     final route =
         kind ??
-        (abs.path.endsWith('.m3u8') || abs.path.endsWith('.m3u') ? 'm' : 's');
+        (abs.path.toLowerCase().endsWith('.m3u8') ||
+                abs.path.toLowerCase().endsWith('.m3u')
+            ? 'm'
+            : 's');
     final i = idx >= 0 ? '&i=$idx' : '';
     return 'http://127.0.0.1:$port/$route?t=$_token&g=$group&u=${_b64(abs.toString())}$i';
   }
@@ -910,6 +929,15 @@ class FastProxyServer {
           await _relayError(req, f.resp, target, '分片上游');
           return;
         }
+        // ★ v2.9.7：分片路由收到清单 —— 说明这张清单被上游以「无后缀路径 + Range」
+        //   的形式要走了。绝不能把清单字节当分片透传（播放器会得到乱码）。
+        //   丢掉这份响应，交给清单路径用 meta 池重取（autoUncompress=true）。
+        if (_needsTextPath(f.resp, _typeOf(f.resp, target))) {
+          await f.resp.drain<void>().catchError((_) {});
+          _log('分片路由收到清单(Range)，转清单重写', level: 'warn', detail: '$target');
+          await _servePlaylist(req, target);
+          return;
+        }
         await _streamThrough(req, f.resp, _typeOf(f.resp, target));
         return;
       }
@@ -918,6 +946,16 @@ class FastProxyServer {
       final up = fetched.resp;
       final ct = _typeOf(up, target);
       final cl = up.contentLength;
+
+      // ★ v2.9.7：同上，无 Range 分支的类型兜底。
+      //   路由分类再怎么修，也可能遇到「清单伪装成 .ts」或新形态的源站，
+      //   所以这里再做一次内容类型判定，宁可多重取一次也不要把乱码交给解码器。
+      if (_needsTextPath(up, ct)) {
+        await up.drain<void>().catchError((_) {});
+        _log('分片路由收到清单/压缩文本，转文本路径', level: 'warn', detail: '$target ct=$ct');
+        await _servePlaylist(req, target);
+        return;
+      }
 
       // ★ v2.9.2：上游非 2xx 必须原样回状态码。
       //
@@ -999,6 +1037,31 @@ class FastProxyServer {
 
   static String _typeOf(HttpClientResponse up, Uri target) =>
       up.headers.contentType?.mimeType ?? _guessType(target.path);
+
+  /// 响应体是不是 HLS 清单（mime 层）。
+  ///
+  /// 采集源常见的三种写法：`application/vnd.apple.mpegurl`、
+  /// 老的 `application/x-mpegURL`、以及把清单当文本发的 `text/plain`。
+  /// 后两种在 `_looksLikeM3u8Head` 那层还能靠内容判定兜住，这里只负责
+  /// 「一眼就能看出的清单」——用于路由分类出错时的自纠。
+  static bool _isPlaylistMime(String contentType) {
+    final c = contentType.toLowerCase();
+    return c.contains('mpegurl') || c.contains('m3u');
+  }
+
+  /// 这个响应必须走「文本路径」（清单重写 / 解压后中继），不能当分片透传。
+  ///
+  /// 两个触发条件：
+  ///  1. mime 一眼就是清单；
+  ///  2. 上游带 `Content-Encoding: gzip` —— `_playClient.autoUncompress=false`，
+  ///     压缩字节直接透传等于把乱码交给解码器；而清单被 gzip 是国内源站的常态。
+  ///     分片是 TS/fMP4，正常不会被 gzip，所以这条不会误伤。
+  static bool _needsTextPath(HttpClientResponse up, String contentType) {
+    if (_isPlaylistMime(contentType)) return true;
+    final enc =
+        (up.headers.value(HttpHeaders.contentEncodingHeader) ?? '').toLowerCase();
+    return enc.contains('gzip');
+  }
 
   /// 前缀探针：跳过 UTF-8 BOM 与空白后是否等于 `#EXTM3U`。
   ///
@@ -1257,7 +1320,9 @@ class FastProxyServer {
         final loc = resp.headers.value(HttpHeaders.locationHeader);
         await resp.drain<void>();
         if (loc == null) return _Fetched(resp, cur);
-        cur = cur.resolve(loc);
+        // ★ v2.9.7：相对 Location 也要继承 base 的 query。
+        //   国内源的签名常在 ?t=&key= 上，`Uri.resolve` 会把它丢掉，一跳 403。
+        cur = _resolveKeepQuery(cur, loc);
         continue;
       }
       return _Fetched(resp, cur);

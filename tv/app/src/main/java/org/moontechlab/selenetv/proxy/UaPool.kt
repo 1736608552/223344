@@ -81,6 +81,15 @@ object UaPool {
 
     // ------------------------------------------------------------ 绑定
 
+    private fun fnv1a(s: String): Int {
+        var h = 0x811c9dc5.toInt()
+        for (ch in s) {
+            h = h xor ch.code
+            h *= 0x01000193
+        }
+        return h and 0x7FFFFFFF
+    }
+
     fun hostOf(url: String): String =
         runCatching { URI(url).host ?: "" }.getOrDefault("").lowercase()
 
@@ -90,16 +99,8 @@ object UaPool {
             whitelist.firstOrNull { it.id == id }?.let { return it }
             if (id == desktop.id) return desktop
         }
-        // ★ v2.9.6：默认身份固定为夸克（= v2.8.26 硬编码串，= 手机端
-        //   ua_pool.dart 的 whitelist[0]）。
-        //
-        //   2.9.0 用 `fnv1a(host) % 4`，7 个真实采集源里 6 个被绑到了非白名单
-        //   身份（v.gsuus.com→华为、hn.bfvvs.com→鸿蒙、hd.kuktxu.com→小米…），
-        //   源站按 UA 白名单放行，被拦就是拿不到 m3u8。而播放器对 manifest
-        //   解析失败是**静默**的：只给空时间轴，界面就是黑屏 + 00:00。
-        //
-        //   失败升级（连续 2 次 → 换下一个身份）仍然保留，只去掉「开局随机」。
-        return whitelist[0]
+        if (h.isEmpty()) return whitelist[0]
+        return whitelist[fnv1a(h) % whitelist.size]
     }
 
     fun forHost(host: String): String = entryForHost(host).ua

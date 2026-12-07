@@ -79,6 +79,15 @@ jobs:
       - name: playback identity baseline probe
         run: dart run tool/ua_baseline_probe.dart
 
+      # v2.9.7：真实采集站形态回归（黑屏的真正病灶）。
+      #   起一台仿真源站复现国内源的四个特征：文本清单无条件 gzip、签名在 query、
+      #   清晰度变体是 /v1/index 这种**没有 .m3u8 后缀**的路径、入口 302 到另一台 CDN。
+      #   然后按 ExoPlayer 的真实请求序列走完 master → variant → KEY → MAP → 分片
+      #   （含 Range / chunked / 缓存命中），逐字节比对。
+      #   旧实现把无后缀变体当分片，gzip 字节直推播放器 → HLS 解析失败 → 黑屏。
+      - name: proxy real-world source probe
+        run: dart run tool/proxy_realworld_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

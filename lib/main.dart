@@ -33,13 +33,18 @@ import 'package:luna_tv/services/version_service.dart';
 // v2.5.78: 启动时自动检查更新, 弹 UpdateDialog
 import 'package:luna_tv/widgets/update_dialog.dart';
 
-/// v2.9.5：手机端本地环回加速代理的总开关。
+/// 手机端本地环回加速代理的总开关。
 ///
-/// 默认 `false` —— 播放链路与 v2.8.26 完全一致（纯直连 + 固定夸克 UA）。
-/// 2.9.0~2.9.3 的代理链路在真实采集源上会导致「黑屏 + 00:00 / 00:00」，
-/// 用户对照实验已确认 2.8.26 无此问题。代码保留，便于随时置 `true` 复跑
-/// A/B（诊断面板里会显示代理端口与最近 40 条事件）。
-const bool kEnableLocalAccel = false;
+/// v2.9.5 曾置 `false`（先恢复播放），v2.9.7 置回 `true`：代理里真正的缺陷
+/// 已经定位并修掉 —— master 清单里**没有 `.m3u8` 后缀**的清晰度变体
+/// （`/v1/index` 这类国内源常见写法）被当成「分片」，于是 gzip 字节原样
+/// 推给播放器，HLS 解析失败且 ExoPlayer 不抛异常 → 黑屏 + 00:00 / 00:00。
+/// `tool/proxy_realworld_probe.dart` 现在按 ExoPlayer 的真实请求序列把整条
+/// 链跑通（28 条断言，含 gzip / 签名 query / 302 / 无后缀变体 / KEY / MAP）。
+///
+/// 保险仍然保留：`exo_player_backend` 在 initialize 失败或时间轴为空时，
+/// 会用原始地址自动重建一次 controller —— 代理再出问题也不会黑屏。
+const bool kEnableLocalAccel = true;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -59,18 +64,15 @@ void main() async {
   //   不传敏感信息, 用户主动配的源.
   HttpOverrides.global = _AllowBadCertsOverrides();
 
-  // ★ v2.9.5：本地环回加速代理默认**关闭**，播放链路回到 v2.8.26 的纯直连。
+  // ★ v2.9.7：本地环回加速代理重新启用（kEnableLocalAccel = true）。
   //
-  //   证据链：2.8.26 播放/速度均正常 → 2.9.0 引入 /m 代理后「直接播放没速度」
-  //   → 2.9.1~2.9.3 修了队头阻塞、gzip、签名 query、类型门禁 → 用户仍报
-  //   「黑屏 + 00:00 / 00:00」。代理这条链路在自建限速上游上能测出 9ms，
-  //   但在真实采集源上拿不到一份可播放的清单 —— 收益是实验室里的，
-  //   代价是整个源不可用。所以默认关掉，代码保留（诊断面板会显示
-  //   「未启动，当前为直连」），需要 A/B 时把 kEnableLocalAccel 置 true。
-  //
-  //   同时 2.9.0 的第二处回归也在这里恢复：UA 从「固定夸克」变成了
-  //   `fnv1a(host) % 4` 轮换，3/4 的源会拿到非白名单身份 → 被 WAF 拦 →
-  //   m3u8 拿不到 → video_player 不抛错，只给空时间轴（就是那张截图）。
+  //   上一轮（v2.9.5）为了先恢复播放把它关了，那是「止血」不是「治好」。
+  //   真正的病灶在路由分类：master 清单里的变体行按「后缀是否 .m3u8」判类型，
+  //   而国内源大量写成 `/v1/index`、`/1080p/index` —— 没有后缀 → 被当成分片
+  //   → `_playClient`（autoUncompress=false）取到 gzip 字节后原样推给播放器
+  //   → HLS 解析失败、ExoPlayer 静默 → 黑屏 + 00:00 / 00:00。
+  //   现在：master 里所有裸 URI 一律按子清单（route=/m），且分片路径再按
+  //   内容类型/Content-Encoding 做一次自纠兜底。
   if (kEnableLocalAccel) {
     try {
       await FastProxyServer.boot();
