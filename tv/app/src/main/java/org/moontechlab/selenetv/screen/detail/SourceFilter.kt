@@ -70,7 +70,9 @@ object SourceFilter {
      *  1. 归一化后严格相等（含「第一季」等价）—— 最强
      *  2. 互相包含且长度比 >= 0.6 —— 修掉「前缀/副标题缺失」，同时把
      *     「龙餐馆」⊂「欢迎光临龙餐馆」（比 0.43）挡在外面
-     *  3. 分隔符切段后共同段 >= 2 —— 修掉「盗墓笔记之怒海潜沙&秦岭神树」这种多段标题
+     *  3. 分隔符切段后**一方是另一方的子集**且共同段 >= 2 —— 修多段标题，
+     *     且不允许「两边各有一段不同」：`盗墓笔记之怒海潜沙&秦岭神树` 与
+     *     `盗墓笔记之重启&秦岭神树` 虽然共同段有 2 个，但彼此都不是子集 → 拒绝。
      *
      * 刻意**不**做「模糊相似度」：宁缺毋滥，串片的代价远大于少一个源；
      * 真正强匹配由调用方用 `source+id` 直接注入，不走本函数。
@@ -92,8 +94,9 @@ object SourceFilter {
 
         val segsA = splitTitleSegments(a)
         val segsB = splitTitleSegments(b)
-        val common = segsA.intersect(segsB).count { it.length >= 2 }
-        return common >= 2
+        val common = segsA.intersect(segsB).size
+        val subset = segsA.containsAll(segsB) || segsB.containsAll(segsA)
+        return subset && common >= 2
     }
 
     /** 标题分段：按「&＆：:-－·｜|/，,」与「之」切，丢掉过短碎片。 */

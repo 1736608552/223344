@@ -114,4 +114,17 @@ class SourceFilterHistoryMatchTest {
             SourceFilter.matchesHistory(result("扫黑风暴"), "龙餐馆", "2021")
         )
     }
+
+    @Test
+    fun `同系列不同部不得命中 - 重启 vs 怒海潜沙`() {
+        // 共同段有 2 个（盗墓笔记 / 秦岭神树），但彼此都不是对方的子集：
+        // 一边多「怒海潜沙&」，一边多「重启」→ 必须拒绝（两段硬断点）。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("盗墓笔记之重启&秦岭神树", "2020"),
+                "盗墓笔记之怒海潜沙&秦岭神树",
+                "2020",
+            )
+        )
+    }
 }
