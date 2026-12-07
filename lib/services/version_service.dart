@@ -151,6 +151,16 @@ class VersionService {
       }
 
       if (info != null) {
+        // 最后一道闸：地址必须真能下。HEAD 不通过就这轮不提示 —— 宁可晚一轮，
+        // 也不能让用户点进「进度条不动 / 下载失败」（v2.9.2/v2.9.3 窗口期的真实现象）。
+        final fileName = info.assetFileName;
+        if (fileName != null && fileName.isNotEmpty) {
+          final rawUrl = '$githubRepoUrl/releases/download/v${info.latestVersion}/$fileName';
+          if (!await _urlExists(rawUrl)) {
+            DiaryService.add('[Version] 资产不可下载，本轮不提示: $rawUrl');
+            return null;
+          }
+        }
         DiaryService.add('[Version] update found: current=$currentVersion, latest=${info.latestVersion}');
       } else {
         DiaryService.add('[Version] already latest or check complete: current=$currentVersion');
@@ -347,7 +357,30 @@ class VersionService {
     return '';
   }
 
-  /// 资产存在性校验：该 tag 下当前平台的包是否真的可下载（HEAD，跟随重定向）。
+  /// 资产是否真的可下载（HEAD，200/206 才算）。
+  ///
+  /// 这是整条更新链路的**最后一道闸**：无论版本号从哪条通道来（302 探测 / pubspec / API），
+  /// 只要这个地址 HEAD 不通过就绝不交给用户 —— 宁可这轮不提示更新，也不能让他点进「下载失败」。
+  /// 只试最可能的 3 条线（前两条加速线 + 直连），避免为了校验把首屏拖慢。
+  static Future<bool> _urlExists(String rawUrl) async {
+    if (rawUrl.isEmpty) return false;
+    final candidates = <String>[
+      for (final p in githubCdnPrefixes.take(2)) '$p$rawUrl',
+      rawUrl,
+    ];
+    for (final u in candidates) {
+      try {
+        final resp = await http.head(
+          Uri.parse(u),
+          headers: const {'User-Agent': 'LunaTV'},
+        ).timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 200 || resp.statusCode == 206) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// 资产存在性校验：该 tag 下当前平台的包是否真的可下载。
   static Future<bool> _assetExists(String tag) async {
     final version = _cleanVersion(tag);
     final fileName = Platform.isWindows
@@ -355,22 +388,12 @@ class VersionService {
         : Platform.isIOS
             ? 'LunaTV-Mobile-v$version-unsigned.ipa'
             : 'LunaTV-Mobile-v$version.apk';
-    final rawUrl = '$githubRepoUrl/releases/download/$tag/$fileName';
-    final candidates = <String>[for (final p in githubCdnPrefixes) '$p$rawUrl', rawUrl];
-    for (final u in candidates) {
-      try {
-        final resp = await http.head(
-          Uri.parse(u),
-          headers: const {'User-Agent': 'LunaTV'},
-        ).timeout(const Duration(seconds: 5));
-        if (resp.statusCode == 200 || resp.statusCode == 206) return true;
-      } catch (_) {}
-    }
-    return false;
+    return _urlExists('$githubRepoUrl/releases/download/$tag/$fileName');
   }
 
   /// 获取当前平台的默认兜底下载文件名与加速 URL
-  static Map<String, String> _getFallbackDownloadInfo(String latestVersion) {    if (Platform.isWindows) {
+  static Map<String, String> _getFallbackDownloadInfo(String latestVersion) {
+    if (Platform.isWindows) {
       final fileName = 'LunaTV-PC-v$latestVersion-windows-x64.zip';
       final rawUrl = '$githubRepoUrl/releases/download/v$latestVersion/$fileName';
       return {

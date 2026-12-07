@@ -222,6 +222,12 @@ object UpdateService {
             Log.i(TAG, "判定为已是最新或无可装资产：current=$current latest=${release.tagName}")
             return null
         }
+        // 最后一道闸：地址必须真能下。HEAD 不通过就这轮不提示 —— 宁可晚一轮，
+        // 也不能让用户点进「进度条不动 / 下载失败」。
+        if (!urlExists(info.apkUrl)) {
+            Log.w(TAG, "资产 HEAD 校验未通过，本轮不提示更新：${info.apkUrl}")
+            return null
+        }
         val acceleratedUrl = buildGithubAssetUrl(info.apkUrl)
         Log.i(TAG, "命中更新：${info.version} (${info.abi}) 资产=${info.apkSize}B url=$acceleratedUrl")
         return info.copy(apkUrl = acceleratedUrl)
@@ -358,13 +364,16 @@ object UpdateService {
     }
 
     /**
-     * 资产存在性校验：`HEAD releases/download/<tag>/<family>-arm64-v8a.apk`。
-     * 只在「拿 pubspec 当候选」的降级路径上用一次，避免把 404 地址交给用户。
+     * 资产是否真的可下载（HEAD，200/206 才算）。
+     *
+     * 这是整条更新链路的**最后一道闸**：无论版本号从哪条通道来（302 探测 / pubspec / API），
+     * 只要这个地址 HEAD 不通过就绝不交给用户 —— 宁可这轮不提示更新，也不能让他点进「下载失败」。
+     * 只测两条线（用户手选线路或默认线路 + 直连），避免为了校验把首屏拖慢。
      */
-    private fun assetExists(tag: String, isCar: Boolean): Boolean {
-        val family = if (isCar) "LunaTV-Car" else "LunaTV-TV"
-        val target = "$RELEASE_WEB/releases/download/$tag/$family-arm64-v8a.apk"
-        val candidates = (GITHUB_CDN_PREFIXES.map { "$it$target" } + target).distinct()
+    private fun urlExists(url: String): Boolean {
+        if (url.isEmpty()) return false
+        val preferred = AppDataService.getGithubDataSourceSync().cdnPrefix ?: GITHUB_CDN_PREFIXES.first()
+        val candidates = listOf("$preferred$url", url).distinct()
         for (u in candidates) {
             try {
                 val req = Request.Builder().url(u).head().header("User-Agent", "LunaTV").build()
@@ -385,6 +394,12 @@ object UpdateService {
             }
         }
         return false
+    }
+
+    /** 某 tag 下当前渠道的 arm64 包是否存在（pubspec 降级候选的准入条件）。 */
+    private fun assetExists(tag: String, isCar: Boolean): Boolean {
+        val family = if (isCar) "LunaTV-Car" else "LunaTV-TV"
+        return urlExists("$RELEASE_WEB/releases/download/$tag/$family-arm64-v8a.apk")
     }
 
     /** 读 `pubspec.yaml@main` 的版本号（= 代码版本，**不等于**已发布版本）。 */
