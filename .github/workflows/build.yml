@@ -498,12 +498,31 @@ jobs:
               b=$(basename "$f")
               case "$b" in
                 SHA256SUMS.txt) continue ;;
+                # 同一份包的无版本号别名（构建目录里顺手复制的那份）：
+                #   带 tag 的正式名已存在时整行跳过，免得读成「这个版本发了两份 TV 包」
+                LunaTV-TV-arm64-v8a.apk|LunaTV-TV-armeabi-v7a.apk|LunaTV-TV-hisense.apk)
+                  [ -f "release_dist/LunaTV-TV-${TAG}-${b#LunaTV-TV-}" ] && continue
+                  p="TV（遥控器）" ;;
+                LunaTV-Car-arm64-v8a.apk|LunaTV-Car-armeabi-v7a.apk)
+                  [ -f "release_dist/LunaTV-Car-${TAG}-${b#LunaTV-Car-}" ] && continue
+                  p="车机（触摸屏）" ;;
+                LunaTV-PC-windows-x64.zip)
+                  [ -f "release_dist/LunaTV-PC-${TAG}-windows-x64.zip" ] && continue
+                  p="Windows PC" ;;
                 LunaTV-Mobile-*.apk)   p="安卓手机端" ;;
                 LunaTV-Mobile-*.ipa)   p="苹果 iOS" ;;
                 LunaTV-PC-*.zip)       p="Windows PC" ;;
                 LunaTV-TV-*-hisense.apk) p="TV · 海信渠道" ;;
                 LunaTV-TV-*)           p="TV（遥控器）" ;;
                 LunaTV-Car-*)           p="车机（触摸屏）" ;;
+                # 构建目录带出来的原始名：同一份包，带 tag 的正式名已在表里时跳过，
+                #   免得读成「这个版本发了两份手机包」
+                app-release.apk)
+                  [ -f "release_dist/LunaTV-Mobile-${TAG}.apk" ] && continue
+                  p="安卓手机端（原始名）" ;;
+                app-release-unsigned.ipa)
+                  [ -f "release_dist/LunaTV-Mobile-${TAG}-unsigned.ipa" ] && continue
+                  p="苹果 iOS（原始名）" ;;
                 *)                      p="其他" ;;
               esac
               printf '| %s | `%s` | %.1f MB |\n' "$p" "$b" "$(awk "BEGIN{printf \"%.1f\", $(stat -c%s "$f")/1048576}")"
