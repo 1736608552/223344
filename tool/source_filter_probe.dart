@@ -75,8 +75,8 @@ List<SearchResult> _realWorld({
   const exactKeys = ['jsonplayer_jx', 'ucyy_acc', 'bf_line'];
   final out = <SearchResult>[];
   for (var i = 0; i < 21; i++) {
-    final key = 'src$i';
-    final isExact = exactKeys.contains(key);
+    final isExact = i < exactKeys.length;
+    final key = isExact ? exactKeys[i] : 'src$i';
     out.add(_r(
       title: isExact ? exact : short,
       source: key,
