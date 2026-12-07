@@ -56,8 +56,24 @@ class SearchResult {
       year: json['year'] ?? '',
       desc: json['desc'],
       typeName: json['type_name'],
-      doubanId: json['douban_id'],
+      doubanId: _parseDoubanId(json['douban_id']),
     );
+  }
+
+  /// v2.9.11: douban_id 兼容 int / string / double。
+  ///
+  /// 从 v2.9.11 起 doubanId 是播放页「豆瓣 ID 强匹配」的主判据（对齐 TV
+  /// `SourceFilter.matchesContent`），不同后端/采集站可能把 douban_id 返回成
+  /// 字符串（"12345"）或浮点。原来直接 `json['douban_id']` 赋给 `int?`，
+  /// 类型不符会在 fromJson 抛 TypeError —— 一条脏数据就能把整次搜源打断，
+  /// 所以这里不赌类型。
+  static int? _parseDoubanId(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    final s = raw.toString().trim();
+    if (s.isEmpty) return null;
+    return int.tryParse(s);
   }
 
   /// 转换为JSON

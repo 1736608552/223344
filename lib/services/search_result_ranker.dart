@@ -272,8 +272,12 @@ class SearchResultRanker {
   /// 用白名单不用黑名单, 避免「之风起」「之灵界」这种 IP 子系列钻空子.
   static bool _isValidVersionSuffix(String s) {
     if (s.isEmpty) return true;  // 完全等于 query, 已在上一步 return
-    // 第X季: 第 + 中文数字或阿拉伯数字 + 季
-    if (RegExp(r'^第[\d零一二三四五六七八九十百千万]+季$').hasMatch(s)) return true;
+    // 第X季: 仅「第1季 / 第一季」等价于无季标注（v2.8.23 惯例：采集站没写季数
+    //   就是第一季）。第二季及以后是**不同内容**，v2.9.11 从白名单里剔除 ——
+    //   原来 `^第[\d零一二三四五六七八九十百千万]+季$` 会让「庆余年」入口把
+    //   「庆余年 第二季」当合法后缀放行，直接串到下一季；TV 的 titlesMatch
+    //   不认这个后缀，两端行为不一致。
+    if (RegExp(r'^第[1一]季$').hasMatch(s)) return true;
     // 第X部
     if (RegExp(r'^第[\d零一二三四五六七八九十百千万]+部$').hasMatch(s)) return true;
     // 新版/重制版/加长版/未删减版/完整版/剧场版/修复版/高清版
@@ -297,6 +301,171 @@ class SearchResultRanker {
     // 剧场版/电影/OVA/TV/TV版/Plus 等在前
     if (RegExp(r'^(剧场版|电影|电影版|电视剧|tv版?|tv|ova|plus)$', caseSensitive: false).hasMatch(s)) return true;
     return false;
+  }
+
+  /// v2.9.11: 宽松标题匹配 —— 对齐 TV 端 `SourceFilter.matchesHistory`。
+  ///
+  /// 背景（线上实测：手机端「选源播放」只有 3 个源，TV 端十几个）：
+  ///   手机端播放页取源只有 [resultMatchesQueryStrict] 一档，而豆瓣标题常带
+  ///   系列前缀、采集站 `vod_name` 常省略：
+  ///     豆瓣：盗墓笔记之怒海潜沙&秦岭神树
+  ///     采集站：怒海潜沙&秦岭神树
+  ///   「盗墓笔记之」既不是 query 的前缀也不是合法版本前缀（白名单只有
+  ///   剧场版/电影/电视剧/tv/ova/plus），于是 21 个源里 18 个被丢，
+  ///   只剩 3 个标题恰好一字不差的源；又因 `strict.length >= 3` 直接返回，
+  ///   连「多数年份重算」都不会跑 → 源数被钉死在 3。
+  ///
+  /// 分级判据（与 TV 完全一致，全部要求年份兼容，防止串到别的季）：
+  ///  1. 严格档（直接复用 [resultMatchesQueryStrict]）
+  ///  2. 互相包含且长度比 >= 0.6 —— 修「前缀/副标题缺失」，同时把
+  ///     「龙餐馆」⊂「欢迎光临龙餐馆」(0.43) 挡在外面
+  ///  3. 分隔符切段后一方是另一方的子集且共同段 >= 2 —— 修多段标题，
+  ///     且不允许「两边各有一段不同」
+  ///
+  /// 刻意不做模糊相似度：宁缺毋滥，串片的代价远大于少一个源。
+  static bool resultMatchesLoose(
+    SearchResult r,
+    String query,
+    String expectedYear,
+  ) {
+    if (r.title.isEmpty || query.isEmpty) return true;
+
+    // 1. 年份兼容 (缺年份 / unknown 放行；双方都有明确年份时必须相等)
+    if (expectedYear.isNotEmpty && expectedYear != 'unknown') {
+      final rYear = r.year;
+      if (rYear.isNotEmpty && rYear != 'unknown' && rYear != expectedYear) {
+        return false;
+      }
+    }
+
+    // 2. 严格档先过
+    if (resultMatchesQueryStrict(r, query, expectedYear)) return true;
+
+    final a = _normalize(r.title);
+    final b = _normalize(query);
+    if (a.isEmpty || b.isEmpty) return false;
+
+    // 3. 互相包含 + 长度比门槛
+    final shorter = a.length <= b.length ? a : b;
+    final longer = a.length <= b.length ? b : a;
+    if (longer.contains(shorter) && shorter.length * 10 >= longer.length * 6) {
+      return true;
+    }
+
+    // 4. 分段子集判据
+    final segsA = _splitSegments(r.title);
+    final segsB = _splitSegments(query);
+    if (segsA.isEmpty || segsB.isEmpty) return false;
+    final common = segsA.intersection(segsB).length;
+    final subset = segsA.containsAll(segsB) || segsB.containsAll(segsA);
+    return subset && common >= 2;
+  }
+
+  /// 标题分段：按「&＆：:-－·｜|/，,、之」切，丢掉过短碎片。
+  ///
+  /// 用「保留分隔符」的归一化 —— [_normalize] 会把 `& : - ·` 全删掉
+  /// （正则 `[^\w\u4e00-\u9fff]`），删完就没法按分隔符切了；TV 的
+  /// `normalizeTitleForMatch` 只删空格和括号，所以它切得出来。
+  static Set<String> _splitSegments(String raw) => raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[()（）\[\]【】｛｝{}]'), '')
+      .replaceAll(RegExp(r'\s+'), '')
+      .split(RegExp(r'[&＆：:\-－·｜|/，,、之]'))
+      .map((e) => e.trim())
+      .where((e) => e.length >= 2)
+      .toSet();
+
+  /// v2.9.11: 播放页「选源」三档选择 —— 从 PlayerScreen._loadSources 的
+  /// filterCandidates 抽出为纯函数，便于 tool/source_filter_probe.dart 钉行为。
+  ///
+  /// 为什么必须抽出来：同一条剧在 TV 端十几个源、手机端只有 3 个，原因是两端
+  /// 判据档位不同（TV 有 doubanId 档 + 宽松档，手机只有严格档），而这段逻辑
+  /// 埋在 player_screen 的闭包里 —— 静态分析看不出来，只能靠用户截图发现。
+  /// 抽成纯函数后由探针逐条断言。
+  ///
+  /// 顺序（与 TV `SourceFilter` 对齐）：
+  ///  ① doubanId 逐条并集 —— id 相等收、id 为空看标题、id 不符拒
+  ///  ② 宽松标题档（>= 3 个整体返回，有多少给多少，不截断）
+  ///  ③ 少量命中保留（TV accept 也没有数量门槛，1 个也收）
+  ///  ④ 多数年份重算（v2.8.18，仅在不校验年份的宽松命中 >= 3 时才敢用）
+  static List<SearchResult> pickPlayableSources({
+    required List<SearchResult> raw,
+    required String query,
+    String expectedYear = '',
+    String? doubanId,
+    void Function(String message)? log,
+  }) {
+    final playable =
+        raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
+    if (playable.isEmpty) return const [];
+
+    // ① 豆瓣 ID 强匹配（对齐 TV matchesContent 的三路判断）
+    final did = int.tryParse(doubanId?.trim() ?? '');
+    if (did != null && did > 0) {
+      final picked = <SearchResult>[];
+      for (final r in playable) {
+        // id 明确不符（采集站误填 / 异编号体系）→ 只认严格档，不认宽松
+        final idConflict = r.doubanId != null && r.doubanId != did;
+        if (idConflict && !resultMatchesQueryStrict(r, query, expectedYear)) {
+          continue;
+        }
+        final titleOk = resultMatchesLoose(r, query, expectedYear) ||
+            r.title.contains(query) ||
+            query.contains(r.title);
+        if (titleOk) picked.add(r);
+      }
+      if (picked.length >= 3) {
+        log?.call('[SourceFilter] doubanId=$did 强匹配 '
+            '${picked.length} 个源 (可播共 ${playable.length})');
+        return picked;
+      }
+    }
+
+    // ② 宽松标题档
+    final loose = playable
+        .where((r) => resultMatchesLoose(r, query, expectedYear))
+        .toList();
+    if (loose.length >= 3) {
+      log?.call('[SourceFilter] 宽松档命中 ${loose.length} 个源 '
+          '(可播共 ${playable.length})');
+      return loose;
+    }
+
+    // ③ 少量命中（0~2 个）。v2.8.18 的「多数年份重算」原意是救「豆瓣年份与
+    //   采集站标注年差 1 年」，但这招只在样本够时才有统计学意义 —— 单条结果
+    //   改年份等于把搜索词换掉，会把同名不同季的片子串进来。所以先把「不校验
+    //   年份的宽松档」数出来，>= 3 条才敢重算，否则原样返回（0 个就是 0 个）。
+    final looseAll =
+        playable.where((r) => resultMatchesLoose(r, query, '')).toList();
+    if (looseAll.length < 3) return loose;
+
+    final yearCount = <String, int>{};
+    for (final r in looseAll) {
+      final y = r.year.trim();
+      if (y.isEmpty || y == 'unknown') continue;
+      yearCount[y] = (yearCount[y] ?? 0) + 1;
+    }
+    if (yearCount.isEmpty) return loose;
+
+    var majorityYear = '';
+    var majorityCount = 0;
+    yearCount.forEach((y, c) {
+      if (c > majorityCount) {
+        majorityYear = y;
+        majorityCount = c;
+      }
+    });
+    if (majorityYear.isEmpty || majorityYear == expectedYear) return loose;
+
+    final byMajorityYear = looseAll
+        .where((r) => resultMatchesLoose(r, query, majorityYear))
+        .toList();
+    if (byMajorityYear.length > loose.length) {
+      log?.call('[SourceFilter] 参考年份 $expectedYear 命中 ${loose.length} 个, '
+          '改用多数年份 $majorityYear 命中 ${byMajorityYear.length} 个');
+      return byMajorityYear;
+    }
+    return loose;
   }
 
   /// 对结果按相关性排序. 跟 web 端 rankSearchResults 1:1.

@@ -88,6 +88,15 @@ jobs:
       - name: proxy real-world source probe
         run: dart run tool/proxy_realworld_probe.dart
 
+      # v2.9.11：手机端「选源」档位不能少于 TV。
+      #   同一条《盗墓笔记之怒海潜沙&秦岭神树》TV 端十几个源、手机端只剩 3 个 ——
+      #   根因是手机只有严格标题档（没有 doubanId 档、没有宽松档），豆瓣名的
+      #   「盗墓笔记之」前缀让 21 源里 18 个被丢掉，而 `strict.length >= 3`
+      #   又让「多数年份重算」根本不跑。这类「两端逻辑分叉」静态分析看不出来，
+      #   只能靠断言：21 源必须全给，且「重启/龙餐馆/斗罗大陆2/跨季/跨年」必须拒。
+      - name: source filter tiers probe
+        run: dart run tool/source_filter_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

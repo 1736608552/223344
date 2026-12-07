@@ -3074,58 +3074,21 @@ class _PlayerScreenState extends State<PlayerScreen>
       bool hasAutoSelected = false;
       bool hasPreferredSelected = false;
 
-      List<SearchResult> filterCandidates(List<SearchResult> raw) {
-        final playable =
-            raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
-        if (playable.isEmpty) return const [];
-
-        final strict = playable
-            .where((r) => SearchResultRanker.resultMatchesQueryStrict(
-                r, title, widget.videoInfo.year))
-            .toList();
-
-        // v2.8.18: 原来只有「严格结果完全为空」才放宽，于是只要有两三个源年份
-        //   刚好等于入口年份，其余源就永远进不来 —— 源数被钉死在 2~4。
-        //   但直接忽略年份放宽会把同名不同季的剧串进来（v2.8.17 刚为此撤了 ±1 容差），
-        //   所以这里只做一件事：参考年份本身可能错（豆瓣首播年 vs 采集站标注年），
-        //   用标题命中结果里出现最多的年份重算一次，整组仍必须是同一年，不跨年混部。
-        if (strict.length >= 3) return strict;
-
-        final yearCount = <String, int>{};
-        for (final r in playable) {
-          if (!SearchResultRanker.resultMatchesQueryStrict(r, title, '')) {
-            continue;
-          }
-          final y = r.year.trim();
-          if (y.isEmpty || y == 'unknown') continue;
-          yearCount[y] = (yearCount[y] ?? 0) + 1;
-        }
-        if (yearCount.isEmpty) return strict;
-
-        var majorityYear = '';
-        var majorityCount = 0;
-        yearCount.forEach((y, c) {
-          if (c > majorityCount) {
-            majorityYear = y;
-            majorityCount = c;
-          }
-        });
-        if (majorityYear.isEmpty || majorityYear == widget.videoInfo.year) {
-          return strict;
-        }
-
-        final byMajorityYear = playable
-            .where((r) => SearchResultRanker.resultMatchesQueryStrict(
-                r, title, majorityYear))
-            .toList();
-        if (byMajorityYear.length > strict.length) {
-          DiaryService.add(
-              '[SourceFilter] 参考年份 ${widget.videoInfo.year} 命中 ${strict.length} 个, '
-              '改用多数年份 $majorityYear 命中 ${byMajorityYear.length} 个');
-          return byMajorityYear;
-        }
-        return strict;
-      }
+      // ★ v2.9.11: 取源三档选择抽到 SearchResultRanker.pickPlayableSources，
+      //   逻辑（doubanId 逐条并集 → 宽松标题 → 严格标题 → 多数年份重算）
+      //   由 tool/source_filter_probe.dart 离线钉住，避免这里改出「手机 3 源
+      //   / TV 十几源」这种只能靠人肉发现的分叉。
+      List<SearchResult> filterCandidates(List<SearchResult> raw) =>
+          SearchResultRanker.pickPlayableSources(
+            raw: raw,
+            query: title,
+            expectedYear: widget.videoInfo.year,
+            doubanId: widget.videoInfo.doubanId,
+            // DiaryService.add 是 Future<void>，包一层显式丢弃，避免类型擦边
+            log: (String m) {
+              DiaryService.add(m);
+            },
+          );
 
       void applyBatch(List<SearchResult> incoming) {
         if (!mounted || incoming.isEmpty) return;
