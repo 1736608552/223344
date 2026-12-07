@@ -64,6 +64,17 @@ void main() async {
   //   await：bind 回环端口是毫秒级，不 await 会让首个播放入口拿到 null（静默退回直连）。
   try {
     await FastProxyServer.boot();
+    // v2.9.2：把代理层事件汇进播放日记。
+    //
+    //   出问题时用户能提供的线索只有「没速度」「黑屏 + 00:00 / 00:00」，
+    //   而根因可能在源站 403、m3u8 被 gzip、空清单、上游超时里的任意一个。
+    //   代理把每次 playlist/分片/密钥的结果都记进环形缓冲，这里接到 Diary，
+    //   播放器的「播放日志」面板就能直接看到是哪一跳断的。
+    FastProxyServer.instance?.logSink = DiaryService.add;
+    DiaryService.add(
+      '[FastProxy] listening 127.0.0.1:'
+      '${FastProxyServer.instance?.port}',
+    );
   } catch (e) {
     // 端口被占 / 系统限制时不阻断启动，只是退回直连（行为等同 v2.3.0）
     DiaryService.add('[FastProxy] boot failed, fallback to direct: $e');
@@ -197,8 +208,8 @@ class _AppWrapperState extends State<AppWrapper> {
             if (response.statusCode == 200) {
               final content =
                   await SubscriptionService.parseSubscriptionContent(
-                response.body,
-              );
+                    response.body,
+                  );
               if (content != null) {
                 if (content.searchResources != null &&
                     content.searchResources!.isNotEmpty) {
@@ -256,11 +267,7 @@ class _AppWrapperState extends State<AppWrapper> {
 
   @override
   Widget build(BuildContext context) {
-    return const Scaffold(
-      body: Center(
-        child: CircularProgressIndicator(),
-      ),
-    );
+    return const Scaffold(body: Center(child: CircularProgressIndicator()));
   }
 }
 
@@ -273,81 +280,96 @@ class _AllowBadCertsOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final client = super.createHttpClient(context)
-      ..badCertificateCallback =
-          (X509Certificate cert, String host, int port) => true;
+      ..badCertificateCallback = (
+        X509Certificate cert,
+        String host,
+        int port,
+      ) => true;
 
     client.connectionFactory =
         (Uri uri, String? proxyHost, int? proxyPort) async {
-      final targetPort = uri.hasPort
-          ? uri.port
-          : (uri.scheme == 'https' ? 443 : 80);
-      final isHttps = uri.scheme == 'https' && proxyHost == null;
+          final targetPort = uri.hasPort
+              ? uri.port
+              : (uri.scheme == 'https' ? 443 : 80);
+          final isHttps = uri.scheme == 'https' && proxyHost == null;
 
-      if (proxyHost == null &&
-          UserDataService.getDohEnabledSync() &&
-          !DohService.isDohEndpointHost(uri.host)) {
-        final ip = await DohService.resolveHost(uri.host);
-        if (ip != null && ip.isNotEmpty) {
-          if (isHttps) {
-            Future<Socket> connectSecureWithFallback() async {
-              Socket raw;
-              try {
-                final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
-                raw = await Socket.connect(
-                  addr,
-                  targetPort,
-                  timeout: const Duration(seconds: 5),
+          if (proxyHost == null &&
+              UserDataService.getDohEnabledSync() &&
+              !DohService.isDohEndpointHost(uri.host)) {
+            final ip = await DohService.resolveHost(uri.host);
+            if (ip != null && ip.isNotEmpty) {
+              if (isHttps) {
+                Future<Socket> connectSecureWithFallback() async {
+                  Socket raw;
+                  try {
+                    final addr = InternetAddress(
+                      ip,
+                      type: InternetAddressType.IPv4,
+                    );
+                    raw = await Socket.connect(
+                      addr,
+                      targetPort,
+                      timeout: const Duration(seconds: 5),
+                    );
+                  } catch (_) {
+                    raw = await Socket.connect(
+                      uri.host,
+                      targetPort,
+                      timeout: const Duration(seconds: 8),
+                    );
+                  }
+                  return SecureSocket.secure(
+                    raw,
+                    host: uri.host,
+                    onBadCertificate: (_) => true,
+                  );
+                }
+
+                return ConnectionTask.fromSocket(
+                  connectSecureWithFallback(),
+                  () {},
                 );
-              } catch (_) {
-                raw = await Socket.connect(
-                  uri.host,
-                  targetPort,
-                  timeout: const Duration(seconds: 8),
+              } else {
+                Future<Socket> connectPlainWithFallback() async {
+                  try {
+                    final addr = InternetAddress(
+                      ip,
+                      type: InternetAddressType.IPv4,
+                    );
+                    return await Socket.connect(
+                      addr,
+                      targetPort,
+                      timeout: const Duration(seconds: 5),
+                    );
+                  } catch (_) {
+                    return await Socket.connect(
+                      uri.host,
+                      targetPort,
+                      timeout: const Duration(seconds: 8),
+                    );
+                  }
+                }
+
+                return ConnectionTask.fromSocket(
+                  connectPlainWithFallback(),
+                  () {},
                 );
               }
-              return SecureSocket.secure(
-                raw,
-                host: uri.host,
-                onBadCertificate: (_) => true,
-              );
             }
-
-            return ConnectionTask.fromSocket(connectSecureWithFallback(), () {});
-          } else {
-            Future<Socket> connectPlainWithFallback() async {
-              try {
-                final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
-                return await Socket.connect(
-                  addr,
-                  targetPort,
-                  timeout: const Duration(seconds: 5),
-                );
-              } catch (_) {
-                return await Socket.connect(
-                  uri.host,
-                  targetPort,
-                  timeout: const Duration(seconds: 8),
-                );
-              }
-            }
-
-            return ConnectionTask.fromSocket(connectPlainWithFallback(), () {});
           }
-        }
-      }
 
-      if (isHttps) {
-        return SecureSocket.startConnect(
-          uri.host,
-          targetPort,
-          onBadCertificate: (_) => true,
-        );
-      }
-      return Socket.startConnect(
-        proxyHost ?? uri.host,
-        proxyPort ?? targetPort,
-      );
-    };
+          if (isHttps) {
+            return SecureSocket.startConnect(
+              uri.host,
+              targetPort,
+              onBadCertificate: (_) => true,
+            );
+          }
+          return Socket.startConnect(
+            proxyHost ?? uri.host,
+            proxyPort ?? targetPort,
+          );
+        };
 
     return client;
   }

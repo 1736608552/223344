@@ -238,7 +238,15 @@ class ExoPlayerBackend implements PlayerBackend {
     try {
       await c.initialize();
     } catch (e) {
-      DiaryService.add('[ExoPlayer] initialize($playUrl) err: $e');
+      // v2.9.2：失败时把代理层的最近事件一起落进日记。
+      //   「initialize 失败」这句话本身没有任何定位价值 ——
+      //   到底是源站 403、key 拿不到、m3u8 不是清单、还是上游超时，
+      //   全在代理日志里。不带上它，用户只能反馈「没速度」。
+      final proxy = FastProxyServer.instance;
+      DiaryService.add('[ExoPlayer] initialize($playUrl) err: $e'
+          '\n  proxied=${playUrl != bestUrl}'
+          '\n  --- proxy diag ---\n'
+          '${proxy?.recentLogText(limit: 24) ?? '(proxy not running)'}');
       try {
         await c.dispose();
       } catch (_) {}
@@ -294,6 +302,26 @@ class ExoPlayerBackend implements PlayerBackend {
     _width = c.value.size.width.round();
     _height = c.value.size.height.round();
     _duration = c.value.duration;
+
+    // ★ v2.9.2：duration == 0 就是「黑屏 + 00:00 / 00:00」的确切判据。
+    //
+    //   initialize() **不会抛错**：manifest 解析成功、连接 200、UI 正常渲染
+    //   出暂停按钮，但时间轴是空的。用户看到的就是截图里的形态，而日记里
+    //   一个字都没有 —— 这条日志就是为这个形态加的。
+    if (_duration <= Duration.zero) {
+      final proxy = FastProxyServer.instance;
+      DiaryService.add('[ExoPlayer] duration=0 → 黑屏 / 00:00:00'
+          '\n  playUrl=$playUrl'
+          '\n  proxied=${proxiedUrl != bestUrl}'
+          '\n  size=${_width}x$_height'
+          '\n  --- proxy diag ---\n'
+          '${proxy?.recentLogText(limit: 20) ?? '(proxy not running)'}');
+    } else {
+      DiaryService.add('[ExoPlayer] open ok: '
+          '${_duration.inMilliseconds}ms ${_width}x$_height '
+          'proxied=${proxiedUrl != bestUrl}');
+    }
+
     _position = Duration.zero;
     _safeAdd(_durationCtl, _duration);
     _safeAdd(_positionCtl, _position);

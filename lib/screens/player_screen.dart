@@ -19,6 +19,7 @@ import 'package:luna_tv/services/api_service.dart';
 import 'package:luna_tv/services/search_result_ranker.dart';
 import 'package:luna_tv/services/search_service.dart';
 import 'package:luna_tv/services/diary_service.dart';
+import 'package:luna_tv/services/fast_proxy_server.dart';
 import 'package:luna_tv/services/douban_service.dart';
 import 'package:luna_tv/services/page_cache_service.dart';
 import 'package:luna_tv/services/user_data_service.dart';
@@ -7033,6 +7034,23 @@ class _PlayerScreenState extends State<PlayerScreen>
           builder: (context, setSheetState) {
             final combinedReport = StringBuffer();
             combinedReport.writeln(nativeReport);
+
+            // v2.9.2：加速代理诊断。
+            //   起播失败 / 黑屏 / 00:00 的根因几乎全在这一段里 ——
+            //   是 playlist 不是 m3u8、分片 403、key 取不到，还是上游超时。
+            //   以前这段信息只存在于 stderr（手机上根本看不到），现在跟着
+            //   「复制日记」一起走，用户一次就能把完整链路发过来。
+            final proxy = FastProxyServer.instance;
+            combinedReport.writeln('\n=== 本地加速代理 ===');
+            if (proxy == null || !proxy.running) {
+              combinedReport.writeln('(未启动，当前为直连)');
+            } else {
+              combinedReport.writeln('127.0.0.1:${proxy.port} '
+                  'degraded=${proxy.degraded}');
+              final pLog = proxy.recentLogText(limit: 40);
+              combinedReport.writeln(pLog.isEmpty ? '(暂无事件)' : pLog);
+            }
+
             combinedReport.writeln('\n=== 本地 Flutter 最近短剧日记 ===');
             if (localEntries.isEmpty) {
               combinedReport.writeln('(暂无 Flutter 短剧日记)');

@@ -38,6 +38,28 @@ import 'dart:typed_data';
 import 'shortform_policy.dart';
 import 'ua_pool.dart';
 
+/// 代理层的一条诊断记录。
+///
+/// 为什么代理内部要自己留日志：v2.9.0/v2.9.1 出问题时，Diary 里只有
+/// 「initialize 失败」这一句，看不出是哪个请求、哪个状态码、哪一跳挂的。
+/// 用户能提供的唯一线索就是「没速度」「黑屏」，完全无法定位。
+class ProxyLogEntry {
+  ProxyLogEntry(this.at, this.level, this.event, this.detail);
+  final DateTime at;
+  final String level; // info / warn / error
+  final String event;
+  final String detail;
+
+  String get hms =>
+      '${at.hour.toString().padLeft(2, '0')}:'
+      '${at.minute.toString().padLeft(2, '0')}:'
+      '${at.second.toString().padLeft(2, '0')}';
+
+  @override
+  String toString() =>
+      '$hms [$level] $event${detail.isEmpty ? '' : ' | $detail'}';
+}
+
 class FastProxyStats {
   int playlistRequests = 0;
   int segmentRequests = 0;
@@ -143,9 +165,20 @@ class FastProxyServer {
     ..connectionTimeout = const Duration(seconds: 5)
     ..idleTimeout = const Duration(seconds: 60);
 
+  // ★ v2.9.2：meta 池必须开自动解压。
+  //
+  //   国内不少源站/CDN 对文本资源**无条件** gzip（不看 Accept-Encoding）。
+  //   v2.9.0/v2.9.1 三个 client 全设 autoUncompress = false：
+  //     · false → Dart 不发 Accept-Encoding，也**不会**解压响应
+  //     · 源站照样回 Content-Encoding: gzip
+  //     · _readAllText 拿到 gzip 二进制，utf8.decode(allowMalformed) 出一堆 U+FFFD
+  //     · 重写后交给播放器的根本不是合法 m3u8
+  //     · 播放器 manifest 解析失败 → duration = 0
+  //     · 用户看到的就是「黑屏 + 00:00 / 00:00」
+  //   meta 通道只承载 m3u8 / 密钥，没有 Range 语义负担，开解压是纯收益。
   late final HttpClient _metaClient = HttpClient()
     ..maxConnectionsPerHost = 3
-    ..autoUncompress = false
+    ..autoUncompress = true
     ..connectionTimeout = const Duration(seconds: 5)
     ..idleTimeout = const Duration(seconds: 60);
 
@@ -182,13 +215,50 @@ class FastProxyServer {
     _groups.clear();
     _prefetchInflight.clear();
     _prefetchQueued = 0;
-    stderr.writeln(
-      '[FastProxy] $_consecutiveFailures consecutive failures '
-      '-> degraded to direct playback',
-    );
+    _log('熔断：$_consecutiveFailures 次连续失败，已降级为直连', level: 'error');
   }
 
   final FastProxyStats stats = FastProxyStats();
+
+  // ------------------------------------------------------------ 诊断日志
+  //
+  // 环形缓冲 96 条，全在内存，不落盘。三条出口：
+  //   · /__diag      纯文本，adb / curl 直接看
+  //   · recentLogs() UI 诊断面板直接渲染
+  //   · logSink      注入 DiaryService.add，汇进现有播放日记
+  // 本文件保持零 Flutter 依赖（CI 用裸 dart 跑 smoke），所以用回调注入。
+  static const int _logLimit = 96;
+  final List<ProxyLogEntry> _logRing = <ProxyLogEntry>[];
+
+  /// 注入点：`FastProxyServer.instance?.logSink = DiaryService.add;`
+  void Function(String line)? logSink;
+
+  /// 最近一次「拿到但不是 m3u8」的响应首段，排查登录墙 / 错误页用。
+  String? _lastBadPlaylist;
+
+  List<ProxyLogEntry> recentLogs({int limit = 32}) {
+    final n = limit < 0
+        ? 0
+        : (limit > _logRing.length ? _logRing.length : limit);
+    return _logRing.sublist(_logRing.length - n);
+  }
+
+  String recentLogText({int limit = 32}) =>
+      recentLogs(limit: limit).map((e) => e.toString()).join('\n');
+
+  void _log(String event, {String level = 'info', String detail = ''}) {
+    final e = ProxyLogEntry(DateTime.now(), level, event, detail);
+    _logRing.add(e);
+    while (_logRing.length > _logLimit) {
+      _logRing.removeAt(0);
+    }
+    final line = e.toString();
+    stderr.writeln('[FastProxy] $line');
+    // 日记回流不能影响播放：回调里抛异常就静默丢弃
+    try {
+      logSink?.call(line);
+    } catch (_) {}
+  }
 
   /// group -> 该组解析出的分片绝对 URL 列表，用于 idx 顺序预取。
   final Map<String, List<String>> _groups = <String, List<String>>{};
@@ -215,7 +285,7 @@ class FastProxyServer {
       _onRequest,
       onError: (Object e) {
         stats.errors++;
-        stderr.writeln('[FastProxy] server error: $e');
+        _log('server error', level: 'error', detail: '$e');
       },
     );
 
@@ -246,8 +316,8 @@ class FastProxyServer {
     );
     await s.start();
     _instance = s;
-    stderr.writeln(
-      '[FastProxy] listening 127.0.0.1:${s.port} '
+    s._log(
+      'listening 127.0.0.1:${s.port} '
       'cache=${cacheMaxBytes ~/ (1024 * 1024)}MB '
       'play=$playConcurrency prefetch=$prefetchConcurrency',
     );
@@ -325,6 +395,19 @@ class FastProxyServer {
         await _json(req, <String, dynamic>{'ok': true, 'port': port});
         return;
       }
+      if (path == '/__diag') {
+        // 纯文本诊断快照：`adb shell curl` 或 App 内诊断面板直接读。
+        // 一条命令能拿到「代理是否活着 / 是否熔断 / 最近 64 条事件」。
+        final body =
+            'FastProxy 127.0.0.1:$port\n'
+            'degraded=$_degraded failStreak=$_consecutiveFailures '
+            'groups=${_groups.length} cacheEntries=${_cache.length}\n'
+            'lastBadPlaylist=${_lastBadPlaylist ?? '-'}\n'
+            '${'-' * 60}\n'
+            '${recentLogText(limit: 64)}\n';
+        await _text(req, body);
+        return;
+      }
       if (path == '/__stats') {
         stats.cacheBytes = _cache.bytes;
         stats.cacheEntries = _cache.length;
@@ -392,7 +475,7 @@ class FastProxyServer {
         req.response.statusCode = HttpStatus.internalServerError;
         await req.response.close();
       } catch (_) {}
-      stderr.writeln('[FastProxy] $e');
+      _log('请求处理异常', level: 'error', detail: '$e');
     }
   }
 
@@ -404,6 +487,7 @@ class FastProxyServer {
     bool passthrough = false,
   }) async {
     stats.playlistRequests++;
+    final sw = Stopwatch()..start();
 
     // 短剧豁免：302 交还播放器，播放器直连字节 CDN
     final v = ShortFormPolicy.judge(url: target.toString());
@@ -422,13 +506,38 @@ class FastProxyServer {
     if (body == null) {
       stats.errors++;
       _markFail();
-      stderr.writeln('[FastProxy] playlist >32MB, refuse to rewrite: $target');
+      _log('playlist 超过 32MB，拒绝重写', level: 'error', detail: '$target');
       req.response.statusCode = HttpStatus.badGateway;
       await req.response.close();
       return;
     }
     stats.bytesUpstream += body.length;
     _markOk();
+
+    // ★ v2.9.2 内容校验：合法 m3u8 必须以 #EXTM3U 开头。
+    //
+    //   拿到的若不是（gzip 未解压 / 源站回了 HTML 错误页 / 登录墙 / 空响应），
+    //   **绝不能重写后交给播放器**。播放器收到一份「能解析但没有任何分片」的
+    //   清单后不会报错，只会渲染出一个空时间轴 —— 界面正是：
+    //       黑屏 + 00:00 / 00:00 + 暂停按钮可点
+    //   用户完全无从判断，日志里也什么都没有。这里改成 502 + 抓一段原文进日志。
+    var text = body;
+    if (text.startsWith('\uFEFF')) text = text.substring(1); // 去 BOM
+    final head = text.trimLeft();
+    if (!head.startsWith('#EXTM3U')) {
+      stats.errors++;
+      _markFail();
+      _lastBadPlaylist = head.length > 300 ? head.substring(0, 300) : head;
+      _log(
+        'playlist 不是 m3u8，拒绝重写',
+        detail:
+            '$target | 原文首段: '
+            '${_lastBadPlaylist!.replaceAll('\n', r'\n')}',
+      );
+      req.response.statusCode = HttpStatus.badGateway;
+      await req.response.close();
+      return;
+    }
 
     // 用最终 URL（跟随 302 之后）作为 base —— 这是播放列表重写的正确基准。
     // 用原始请求地址会在「源站 302 到另一台 CDN」时把相对路径解析到错误主机。
@@ -443,16 +552,16 @@ class FastProxyServer {
       req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
       // HttpResponse.add 要的是 List<int>，不是 String。
       //   不转码 analyze 直接报 argument_type_not_assignable（CI 已抓到过）。
-      req.response.add(utf8.encode(body));
+      req.response.add(utf8.encode(text));
       await req.response.close();
       return;
     }
 
     final group = _digest(base.toString());
-    final rewritten = _rewritePlaylist(body, base, group);
+    final rewritten = _rewritePlaylist(text, base, group);
 
     // 拿到列表即预取，不等播放器来要
-    final segs = _absoluteSegments(body, base);
+    final segs = _absoluteSegments(text, base);
     // 分组表按「集」增长：一部 100 集的剧就是 100 条，每条存上千个 URL。
     // 不设上限的长会话（连续刷剧）会无界膨胀，这里只保留最近 48 组。
     if (_groups.length >= 48 && !_groups.containsKey(group)) {
@@ -465,6 +574,15 @@ class FastProxyServer {
     }
     _groups[group] = segs;
     if (segs.isNotEmpty) _prefetch(segs);
+
+    // 起播诊断最关键的一条：源站给了几片、耗时多少。
+    //   片数 0 = 空清单（播放器会 00:00/00:00 黑屏，正是用户反馈的形态）；
+    //   耗时 > 3000ms = 源站/CDN 慢，与代理无关，别白折腾代理参数。
+    _log(
+      'playlist 重写完成 ${segs.length} 片',
+      level: segs.isEmpty ? 'warn' : 'info',
+      detail: '${base.host}${base.path} ${sw.elapsedMilliseconds}ms',
+    );
 
     req.response.statusCode = HttpStatus.ok;
     req.response.headers.set(
@@ -519,7 +637,14 @@ class FastProxyServer {
       // 裸 URI 行：master 的 variant 或 media playlist 的分片。
       // 只有「是分片」时才编号：variant 是清单地址，编号会污染预取队列。
       final line = raw.trim();
-      final abs = base.resolve(line);
+      Uri abs;
+      try {
+        abs = _resolveKeepQuery(base, line);
+      } catch (_) {
+        // 单行非法（非法转义 / 乱码）：原样保留这一行，不整份报废。
+        out.writeln(line);
+        continue;
+      }
       final isSeg =
           (abs.scheme == 'http' || abs.scheme == 'https') &&
           !abs.path.endsWith('.m3u8') &&
@@ -527,6 +652,28 @@ class FastProxyServer {
       out.writeln(_wrap(base, line, group, idx: isSeg ? segIdx++ : -1));
     }
     return out.toString();
+  }
+
+  /// 解析相对 URI，并在必要时继承 base 的 query。
+  ///
+  /// ★ v2.9.2：这是「签名源黑屏」的第二个真凶。
+  ///
+  ///   国内大量源的签名不在路径里，而在 query 上（`?t=...&key=...`）。
+  ///   `Uri.resolve('v1/index.m3u8')` 会**丢掉** base 的 query：
+  ///     base : https://cdn/x/index.m3u8?t=abc&key=def
+  ///     ref  : v1/index.m3u8
+  ///     result: https://cdn/x/v1/index.m3u8          ← 签名没了
+  ///   源站一律 403 → 播放列表拿不到 → duration = 0 →
+  ///   界面就是黑屏 + 00:00 / 00:00。
+  ///
+  ///   只在「相对 URI 自身没有 query」且「同 host」时继承：
+  ///   绝对地址自带签名的不动，跨域 CDN 也不把签名带过去。
+  static Uri _resolveKeepQuery(Uri base, String ref) {
+    final abs = base.resolve(ref.trim());
+    if (!abs.hasQuery && base.hasQuery && abs.host == base.host) {
+      return abs.replace(query: base.query);
+    }
+    return abs;
   }
 
   String _wrap(
@@ -537,9 +684,16 @@ class FastProxyServer {
     int idx = -1,
   }) {
     if (raw.isEmpty) return raw;
-    final abs = base.resolve(raw.trim());
-    if (abs.scheme != 'http' && abs.scheme != 'https')
+    Uri abs;
+    try {
+      abs = _resolveKeepQuery(base, raw);
+    } catch (_) {
+      // 非法 URI：原样保留。抛出会把整份清单变成 500，一条坏行毁掉整集。
+      return raw;
+    }
+    if (abs.scheme != 'http' && abs.scheme != 'https') {
       return raw; // data: / skd:
+    }
     final route =
         kind ??
         (abs.path.endsWith('.m3u8') || abs.path.endsWith('.m3u') ? 'm' : 's');
@@ -552,7 +706,12 @@ class FastProxyServer {
     for (final raw in const LineSplitter().convert(text)) {
       final line = raw.trim();
       if (line.isEmpty || line.startsWith('#')) continue;
-      final abs = base.resolve(line);
+      Uri abs;
+      try {
+        abs = _resolveKeepQuery(base, line);
+      } catch (_) {
+        continue;
+      }
       if (abs.scheme == 'http' || abs.scheme == 'https') {
         out.add(abs.toString());
       }
@@ -592,6 +751,10 @@ class FastProxyServer {
       //   真正的播放请求全在排队 —— 拖动进度条后「没速度」就是这么来的。
       if (rangeHeader != null) {
         final f = await _fetch(target, range: rangeHeader, client: _playClient);
+        if (f.resp.statusCode >= 400) {
+          await _relayError(req, f.resp, target, '分片上游');
+          return;
+        }
         await _streamThrough(req, f.resp, _typeOf(f.resp, target));
         return;
       }
@@ -600,6 +763,18 @@ class FastProxyServer {
       final up = fetched.resp;
       final ct = _typeOf(up, target);
       final cl = up.contentLength;
+
+      // ★ v2.9.2：上游非 2xx 必须原样回状态码。
+      //
+      //   v2.9.0/v2.9.1 完全没检查状态码：403 / 404 的 HTML 错误页会走
+      //   「长度明确 → 边推边攒」把几十 KB 的 HTML 当成 TS 分片推给解码器。
+      //   ExoPlayer 解析失败但连接本身是 200，于是既不报错也不重试 ——
+      //   画面黑住、duration 有值、进度条不动。把真实状态码透传回去，
+      //   播放器才会按自己的策略切源 / 重试。
+      if (up.statusCode >= 400) {
+        await _relayError(req, up, target, '分片上游');
+        return;
+      }
 
       // 长度未知（chunked）或超单分片上限 —— 纯透传，不入池。
       // 宁可不缓存，也不要缓存一个无法判定完整性的截断版（TV 端就是这么花屏的）。
@@ -670,11 +845,54 @@ class FastProxyServer {
   static String _typeOf(HttpClientResponse up, Uri target) =>
       up.headers.contentType?.mimeType ?? _guessType(target.path);
 
+  /// 上游非 2xx：把真实状态码 + 一小段响应体透传回播放器，并记一条 warn。
+  ///
+  /// 403 通常是 Referer/UA 防盗链不匹配，404 是分片真的没了，410/451 是下架。
+  /// 这三种在播放器侧表现完全一样（黑屏 / 卡住），只有把状态码与目标 URL
+  /// 一起落到日志里，排查才有方向。
+  Future<void> _relayError(
+    HttpRequest req,
+    HttpClientResponse up,
+    Uri target,
+    String where,
+  ) async {
+    stats.errors++;
+    _markFail();
+    _log('$where ${up.statusCode}', level: 'warn', detail: '$target');
+
+    final res = req.response;
+    res.statusCode = up.statusCode;
+    final ct = up.headers.contentType?.mimeType;
+    if (ct != null) res.headers.set(HttpHeaders.contentTypeHeader, ct);
+
+    // 只转 8KB 错误体：够播放器/人看清是「登录墙」还是「403 页面」，又不至于把
+    // 一整份 HTML 塞进解码器。不设 contentLength → chunked，close 可干净收尾。
+    var forwarded = 0;
+    try {
+      await for (final chunk in up.timeout(upstreamTimeout)) {
+        if (forwarded + chunk.length > 8 * 1024) break;
+        res.add(chunk);
+        forwarded += chunk.length;
+      }
+    } catch (_) {}
+    try {
+      await res.close();
+    } catch (_) {}
+  }
+
   // ------------------------------------------------------------------ 密钥
 
   Future<void> _serveKey(HttpRequest req, Uri target) async {
     // 密钥同样走 meta 池：key 拿不到，整条流一个字节都解不出来
     final fetched = await _fetch(target, client: _metaClient);
+
+    // 403 的 key 一定是身份不对（Referer/UA），404 是 key 路径写错。
+    // 把状态码原样回传，别让播放器拿着一段 HTML 去当 AES key。
+    if (fetched.resp.statusCode >= 400) {
+      await _relayError(req, fetched.resp, target, '密钥上游');
+      return;
+    }
+
     final bytes = await _readAllBytes(fetched.resp, limit: 256 * 1024);
     stats.bytesUpstream += bytes.length;
 
@@ -764,6 +982,19 @@ class FastProxyServer {
     try {
       await res.close();
     } catch (_) {}
+  }
+
+  Future<void> _text(HttpRequest req, String body) async {
+    final raw = utf8.encode(body);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'text/plain; charset=utf-8',
+    );
+    req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    req.response.headers.contentLength = raw.length;
+    req.response.add(raw);
+    await req.response.close();
   }
 
   Future<void> _json(HttpRequest req, Map<String, dynamic> body) async {
