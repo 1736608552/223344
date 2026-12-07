@@ -27,8 +27,10 @@ import 'package:flutter/foundation.dart' show VoidCallback;
 import 'package:video_player/video_player.dart';
 
 import 'package:luna_tv/services/diary_service.dart';
+import 'package:luna_tv/services/fast_proxy_server.dart';
 import 'package:luna_tv/services/hls_quality_selector.dart';
 import 'package:luna_tv/services/player_backend.dart';
+import 'package:luna_tv/services/ua_pool.dart';
 
 class ExoPlayerBackend implements PlayerBackend {
   // ── 内部 state ──────────────────────────────────────
@@ -176,11 +178,23 @@ class ExoPlayerBackend implements PlayerBackend {
     //   "dual audio" (zombie audio that pause/stop/dispose can't reach).
     final myGen = ++_openGeneration;
 
-    final effectiveHeaders = Map<String, String>.from(headers ?? const <String, String>{});
-    final hasUa = effectiveHeaders.keys.any((k) => k.toLowerCase() == 'user-agent');
-    if (!hasUa) {
-      effectiveHeaders['User-Agent'] =
-          'Mozilla/5.0 (Linux; Android 14; 22081212C Build/UP1A.231005.007); AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.260 Mobile Safari/537.36 Quark/7.4.3.700';
+    // v2.9.0: 身份统一 + 本地环回加速。
+    //
+    //   身份：以前这里硬编码一个夸克 UA，其余 5 条链路（m3u8 解析、分片测速、
+    //   延迟测速、fallback、API）各用一个。同一个源被不同身份访问，测速结论
+    //   与播放可行性脱节。现在统一由 UaPool 按 host 决定，且**不接受调用方
+    //   传入的 UA** —— player_screen 的 iPhone UA 一旦混进来，整条链路身份就变了。
+    final provided = headers ?? const <String, String>{};
+    final baseHeaders = UaPool.headersFor(url);
+    final effectiveHeaders = <String, String>{...baseHeaders};
+    for (final e in provided.entries) {
+      final k = e.key.toLowerCase();
+      if (k == 'user-agent') continue; // 身份只由 UaPool 决定
+      // Referer 若 UaPool 已给出（防盗链需要与 UA 匹配的来源页）则不覆盖
+      if (k == 'referer' && (baseHeaders['Referer']?.isNotEmpty ?? false)) {
+        continue;
+      }
+      effectiveHeaders[e.key] = e.value;
     }
 
     // v2.7.83: 「所有源默认最高分辨率播放」
@@ -188,7 +202,22 @@ class ExoPlayerBackend implements PlayerBackend {
     //   URL 再交给 ExoPlayer。video_player 不暴露 trackSelector，无法在
     //   播放器内部强制选档，只能在 URL 层把「低档选项」直接去掉。
     //   2.5s 预算，失败/超时原样返回，不影响起播。
-    final playUrl = await HlsQualitySelector.highest(url, headers: effectiveHeaders);
+    //
+    //   v2.9.0 顺序很重要：先在**原始地址**上选档，再交给代理。
+    //   反过来（先代理后选档）会让选档器拿到 127.0.0.1 的地址直接跳过，
+    //   于是退回 ExoPlayer 自带的 ABR，又会掉回低码率档。
+    final bestUrl = await HlsQualitySelector.highest(url, headers: effectiveHeaders);
+
+    // v2.9.0: 进本地环回代理（长短剧分级由 ShortFormPolicy 判定）。
+    //   收益（相对 v2.3.0 移除代理后的纯直连）：
+    //     · 多连接并发预取 —— 中小 CDN 按连接限速，6 路叠加
+    //     · 边下边推 —— 首块到齐即开始解码，不等整片
+    //     · 内存 LRU —— 后续分片 0 延迟
+    //   短剧/红果/签名源由 playlistUrlFor 内部判定为豁免，返回 null，
+    //   此时保持原地址直连，但 headers 依然是 UaPool 的正确身份。
+    final proxiedUrl =
+        FastProxyServer.instance?.playlistUrlFor(bestUrl) ?? bestUrl;
+    final playUrl = proxiedUrl;
 
     // 选档是一次网络请求，期间可能又有新的 open()（切集连点）把它顶掉，
     // 这里先做一次 generation 检查，避免白建一个 controller 再销毁。

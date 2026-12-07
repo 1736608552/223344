@@ -13,6 +13,7 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Request
 import okhttp3.Response
+import org.moontechlab.selenetv.proxy.UaPool
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
@@ -97,18 +98,35 @@ object SpeedTestService {
 
     /** 解析单条 m3u8 的分辨率与下载速度。任何环节异常 → FAILED。 */
     private suspend fun probe(streamUrl: String): SourceSpeed = withContext(Dispatchers.IO) {
-        val content = getText(streamUrl) ?: return@withContext SourceSpeed(state = SpeedTestState.FAILED)
-        val segments = parseSegments(content, streamUrl)
+        val firstText = getText(streamUrl) ?: return@withContext SourceSpeed(state = SpeedTestState.FAILED)
+
+        // v2.9.0 P0-2: master playlist 必须先展开成 media playlist 再测。
+        //   原来 parseSegments 不区分 master / media，master 里不带 '#' 的行
+        //   是**variant 的 m3u8 地址**，被当成「分片」去下载 512KB：
+        //     文本才 3-8KB，读不满预算 → speedKbps 是个无意义的极小值；
+        //     而 RESOLUTION 又能从同一行读到 → 画质对、速度错，
+        //     分数一半正确一半是垃圾（手机端至少写了 master 判断，TV 端没有）。
+        val mediaUrl = MasterPlaylist.resolvePlayable(streamUrl) ?: streamUrl
+        val content = if (mediaUrl == streamUrl) {
+            firstText
+        } else {
+            getText(mediaUrl) ?: return@withContext SourceSpeed(state = SpeedTestState.FAILED)
+        }
+        val segments = parseSegments(content, mediaUrl)
         if (segments.isEmpty()) return@withContext SourceSpeed(state = SpeedTestState.FAILED)
 
-        val declaredWidth = parseResolutionWidth(content)
+        // RESOLUTION 只写在 master 里，先看 master，再看 media
+        val declaredWidth = parseResolutionWidth(firstText).takeIf { it > 0 }
+            ?: parseResolutionWidth(content)
         val sample = measureDownloadSpeed(segments)
         // m3u8 未声明分辨率时,从首分片 TS 字节兜底解析;加密 HLS 先解密再探测
         val widthPx = if (declaredWidth > 0) {
             declaredWidth
         } else {
             val segmentBytes = sample.firstSegmentBytes
-            val plain = if (segmentBytes == null) null else decryptFirstSegmentIfNeeded(content, streamUrl, segmentBytes)
+            val plain =
+                if (segmentBytes == null) null
+                else decryptFirstSegmentIfNeeded(content, mediaUrl, segmentBytes)
             chooseWidth(0, plain, TsResolutionProbe::parseWidth)
         }
         SourceSpeed(
@@ -311,10 +329,21 @@ object SpeedTestService {
         })
     }
 
-    private fun request(url: String): Request = Request.Builder()
-        .url(url)
-        .header("User-Agent", UA)
-        .header("Accept", "*/*")
-        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-        .build()
+    private fun request(url: String): Request {
+        // v2.9.0 P0: 测速与播放必须同身份。
+        //   原来这里写死桌面 Chrome/91，而播放走 FastStreamProxy 的白名单 UA
+        //   （夸克/华为/小米/鸿蒙）。结果测出来的是「桌面 UA 不被限速的源」，
+        //   能播的却是「白名单 UA 被放行的源」—— 两个集合不重叠，好源被判
+        //   FAILED、慢源排到前面。这条比测速慢严重得多。
+        val h = UaPool.headers(url)
+        val ua = h["User-Agent"] ?: UA
+        val b = Request.Builder()
+            .url(url)
+            .header("User-Agent", ua)
+            .header("Accept", "*/*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        val referer = h["Referer"]
+        if (!referer.isNullOrEmpty()) b.header("Referer", referer)
+        return b.build()
+    }
 }

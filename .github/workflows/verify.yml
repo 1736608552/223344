@@ -1,0 +1,76 @@
+name: Verify (Dart analyze + Kotlin compile)
+
+# 发布前置检查。目的很具体：
+#   build.yml 只在打 tag 时跑，一次失败要等 20+ 分钟才能发现，而且会产出一个
+#   半成品 Release。这个工作流只做「能不能编译」这一件事，把反馈时间压到
+#   3~6 分钟，且不产生任何发布产物。
+#
+# 触发方式：手动 workflow_dispatch，或推到 verify/** 分支。
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'verify/**'
+
+permissions:
+  contents: read
+
+jobs:
+  dart:
+    name: dart-analyze
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: 'stable'
+          cache: true
+
+      - run: flutter pub get
+
+      # errors 必须失败；info/warning 不阻断（存量代码注释里已有大量 lint 噪声）
+      - name: flutter analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: dart format 检查（只看本次新增/改动的文件）
+        continue-on-error: true
+        run: |
+          dart format --output=none --set-exit-if-changed \
+            lib/services/ua_pool.dart \
+            lib/services/shortform_policy.dart \
+            lib/services/fast_proxy_server.dart \
+            lib/services/m3u8_service.dart \
+            lib/services/exo_player_backend.dart \
+            lib/main.dart
+
+  kotlin:
+    name: kotlin-compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Accept Android SDK Licenses & Install Platform 36
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x tv/gradlew
+
+      # 只编译 Kotlin，不打包 APK —— 比 assembleRelease 快得多，足以暴露语法/类型错误
+      - name: Compile Kotlin (standard TV variant)
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:+UseG1GC"
+        run: |
+          cd tv
+          ./gradlew :app:compileStandardTvReleaseKotlin --stacktrace

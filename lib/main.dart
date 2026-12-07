@@ -24,6 +24,7 @@ import 'package:luna_tv/services/content_filter_service.dart';
 import 'package:luna_tv/services/diary_service.dart';
 import 'package:luna_tv/services/doh_service.dart';
 import 'package:luna_tv/services/douban_cache_service.dart';
+import 'package:luna_tv/services/fast_proxy_server.dart';
 import 'package:luna_tv/services/local_mode_storage_service.dart';
 import 'package:luna_tv/services/subscription_service.dart';
 import 'package:luna_tv/services/theme_service.dart';
@@ -49,6 +50,24 @@ void main() async {
   //   修: 跟 web 对齐, 全局信任所有证书. 安全风险可接受 — app 只读源 API,
   //   不传敏感信息, 用户主动配的源.
   HttpOverrides.global = _AllowBadCertsOverrides();
+
+  // v2.9.0: 启动本地环回加速代理。
+  //   咕噜咕噜（GuluGuluTV）那套「极速本地环回加速」的 Dart 版落地：
+  //     L1 127.0.0.1 代理（端口 0 由系统分配 + 随机 token 门禁）
+  //     L3 边下边推（首块即 flush，不等整片）
+  //     L4 多连接并发预取 + 32MB 内存 LRU（播一片、拉六片滚动窗口）
+  //     L5 播放列表全量重写（STREAM-INF / KEY / MAP / PART / PRELOAD-HINT）
+  //   v2.3.0 当初删掉的是「CF Worker + 优选 IP + 回环代理」三件套，
+  //   其中前两件依赖外部服务、确实该删；第三件（回环代理）是纯本地工程，
+  //   删掉它才是「手机端一直转圈、TV 端秒开」的根因。
+  //   短剧/红果/签名源由 ShortFormPolicy 判定后不走代理（见 shortform_policy.dart）。
+  //   await：bind 回环端口是毫秒级，不 await 会让首个播放入口拿到 null（静默退回直连）。
+  try {
+    await FastProxyServer.boot();
+  } catch (e) {
+    // 端口被占 / 系统限制时不阻断启动，只是退回直连（行为等同 v2.3.0）
+    DiaryService.add('[FastProxy] boot failed, fallback to direct: $e');
+  }
 
   // v2.2.0: ExoPlayer (AndroidX Media3) 是 AndroidX Java 库, 不需要
   //   Dart 端 ensureInitialized. 之前 media_kit 的 MediaKit.ensureInitialized()

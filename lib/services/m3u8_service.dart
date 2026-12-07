@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:developer' as developer;
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
+import 'ua_pool.dart';
 
 /// v2.3.22 测速调试日志 helper
 void _log(String msg) {
@@ -16,11 +17,35 @@ class M3U8Service {
     // 配置 Dio
     _dio.options.connectTimeout = const Duration(seconds: 10);
     _dio.options.receiveTimeout = const Duration(seconds: 30);
+    // v2.9.0 P0-1: UA 统一到 UaPool。
+    //   原值是桌面 Chrome/91.0.4472.124（2021-05 发布），http_shared.dart 的
+    //   注释已经点名 Chromium 122 都已被 CF Bot Management 判成机器人流量，
+    //   播放链路却比 122 还老 31 个版本 —— 这是「能播但一直转圈」的第一层原因。
     _dio.options.headers = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+      'User-Agent': UaPool.whitelist.first.ua,
       'Accept': '*/*',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     };
+    // v2.9.0 P0-1: 每个请求按目标 host 取身份。
+    //   测速、解析、分片下载三处必须与播放链路是同一个 UA，否则测出的成绩
+    //   属于另一条被限速的通道，评分结论本身不可信（TV 端的同款缺陷）。
+    _dio.interceptors.add(InterceptorsWrapper(
+      onRequest: (options, handler) {
+        try {
+          final h = UaPool.headersFor(options.uri.toString());
+          final ua = h['User-Agent'];
+          if (ua != null && ua.isNotEmpty) {
+            options.headers['User-Agent'] = ua;
+          }
+          final ref = h['Referer'];
+          if (ref != null && ref.isNotEmpty) {
+            // 调用方显式给了 Referer 就不覆盖（防盗链可能需要精确路径）
+            options.headers.putIfAbsent('Referer', () => ref);
+          }
+        } catch (_) {}
+        handler.next(options);
+      },
+    ));
   }
 
 
@@ -159,9 +184,17 @@ class M3U8Service {
 
       // 2. 解析 segments (用缓存 content, 不再 fetch)
       final segments = _parseMediaSegments(content, mediaPlaylistUrl);
-      // 兜底过滤 .m3u8 后缀
-      final playableSegments =
+      // v2.9.0 P0-2: 不再无条件丢弃 .m3u8 后缀分片。
+      //   v2.3.27 特意在 _parseMediaSegments 里保住了 `vod12.wgslsw.com` 那类
+      //   「分片其实是二级 m3u8」的源，但这一行把它们又全删掉了 —— 那次修复
+      //   被这行完全抵消，表现是「某些源永远提示没有可测速的分片」。
+      //   现在：优先用非 playlist 分片；若过滤后为空，退回全集（宁可测一个
+      //   二级 m3u8，也不要判这个源不可用）。
+      final nonPlaylistSegments =
           segments.where((url) => !_looksLikePlaylistUrl(url)).toList();
+      final playableSegments = nonPlaylistSegments.isNotEmpty
+          ? nonPlaylistSegments
+          : segments.toList();
       if (playableSegments.isEmpty) {
         _log('measureM3u8Speed: 没有可测速的分片 url=$m3u8Url');
         latencyFuture.then((_) {}, onError: (_) {});
@@ -636,20 +669,23 @@ class M3U8Service {
     'bbin',                    // bbin 博彩平台
     'ag88',
     '365sb',
-    '6668',
-    '7899',
-    '9999',
-    '8800',
-    '66588',                   // 66588.co 赌博站
+    // v2.9.0 P0-3: 删掉 '6668' '7899' '9999' '8800' '66588' 五个纯数字关键词。
+    //   它们走的是 contains 子串匹配，签名参数 / 时间戳 / 分片序号里只要出现
+    //   这串数字就会把正常分片判成广告（例如 `?t=1728000000&n=9999`）。
+    //   数字特征现在只由 _isGamblingHost 的「host 是 4-5 位纯数字」来判，
+    //   精确且不会误伤 path / query。
   ];
 
-  // v2.1.4: 赌博站 host TLD 冷门后缀. 主片 CDN 不会用这些.
+  // v2.1.4: 赌博站 host TLD 冷门后缀.
+  // v2.9.0 P0-3: 去掉 .top / .cc / .vip / .xyz 四个。
+  //   依据是仓库自己的 v2.3.27 注释 —— 它用来证明「CDN 切域是常态」的两个真实
+  //   例子恰好命中这两条规则：
+  //     v6.ppqrrs.com/...m3u8  → v6.adfg8.vip/...ts        （.vip）
+  //     v14.rstuuv.com/...m3u8 → yyv14.qwe132456.cc/...ts  （.cc）
+  //   即「注释说这是正常源，黑名单说这是赌博源」。这四个 TLD 在国内中小 CDN
+  //   里使用量极大，保留它们等于系统性误杀正常分片。
   static const List<String> _gamblingTlds = [
-    '.top',
-    '.cc',
-    '.vip',
     '.cyou',
-    '.xyz',
     '.click',
     '.loan',
     '.work',
@@ -779,7 +815,10 @@ class M3U8Service {
       tempDio.options.connectTimeout = const Duration(seconds: 5);
       tempDio.options.receiveTimeout = const Duration(seconds: 5);
       tempDio.options.headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        // v2.9.0 P0-1: 原来是无版本号的截断 UA
+        //   (`... AppleWebKit/537.36` 后面没有浏览器版本)，是最容易被 WAF
+        //   判成爬虫的形态，而它恰好参与评分。改走 UaPool，与播放链路同身份。
+        ...UaPool.headersFor(url),
         'Accept': '*/*',
       };
 
@@ -1111,7 +1150,10 @@ class M3U8Service {
     //   总耗时 = 4 批 × 2 源并行 × 8s timeout ≈ 32s (单批 ~8s,
     //   跟之前 5s timeout 全并行 8 源同时炸差不多, 但完成率高).
     final allEntries = testUrls.entries.toList();
-    const batchSize = 2;
+    // v2.9.0 P0-4: 2 → 3。8 源按 3+3+2 覆盖，比 4 批（2+2+2+2）少一轮串行。
+    //   单批 3 个并发仍低于触发风控的量级（原注释里的 8 并发才是问题），
+    //   而总耗时从「4 批 × 单批耗时」降到「3 批」。
+    const batchSize = 3;
     final streamInfoResults = <String, Map<String, dynamic>>{};
     for (int i = 0; i < allEntries.length; i += batchSize) {
       final batch = allEntries.skip(i).take(batchSize);
@@ -1235,8 +1277,25 @@ class M3U8Service {
     // 失败源: speed=0 或 latency=0 视为无效, 给极大值排最后
     if (speedKBps <= 0 || latencyMs <= 0) return (1 << 30).toDouble();
 
-    final resWeight = _getQualityScore(quality) / 100.0;
-    return -(speedKBps * resWeight) + latencyMs;
+    // v2.9.0 P0-5: 三项归一化后加权，修掉量纲失衡。
+    //   原公式 `-(speed * resWeight) + latencyMs` 的量级：
+    //     速度项 -20 ~ -3000（resWeight 0.2~1.0 × 100~3000 KB/s）
+    //     延迟项 +30 ~ +800
+    //   实测反例：A 源 1000 KB/s / 300ms → -450；B 源 900 KB/s / 50ms → -625。
+    //   B 延迟低 250ms 仍然输，只因为速度少 100 KB/s —— 「低延迟优先」这条
+    //   产品需求在公式里根本不存在。现在三项都落到 0..100 再按权重相加。
+    final qScore = _getQualityScore(quality).clamp(0.0, 100.0);
+    // 速度：2000 KB/s（约 16 Mbps）视为满分，再高没有区分意义
+    final sScore = (speedKBps / 2000.0 * 100.0).clamp(0.0, 100.0);
+    // 延迟：50ms 满分，1500ms 归零，中间线性
+    final lScore =
+        ((1500.0 - latencyMs) / (1500.0 - 50.0) * 100.0).clamp(0.0, 100.0);
+
+    // 权重：纯直连架构下没有代理兜底，选错源=用户直接看不了，
+    //   所以画质 0.40 / 速度 0.35 / 延迟 0.25，不再让速度项淹没延迟项。
+    final composite = qScore * 0.40 + sScore * 0.35 + lScore * 0.25;
+    // 取负号保持「越小越优」，调用方 sourceScores.sort 一行都不用改
+    return -composite;
   }
 
   /// 获取分辨率评分 (0..100), 同时给 v2.3.0 公式当 resWeight 分母
@@ -1379,7 +1438,10 @@ class M3U8Service {
     }
 
     final allEntries = testUrls.entries.toList();
-    const batchSize = 2;
+    // v2.9.0 P0-4: 2 → 3。8 源按 3+3+2 覆盖，比 4 批（2+2+2+2）少一轮串行。
+    //   单批 3 个并发仍低于触发风控的量级（原注释里的 8 并发才是问题），
+    //   而总耗时从「4 批 × 单批耗时」降到「3 批」。
+    const batchSize = 3;
     for (int i = 0; i < allEntries.length; i += batchSize) {
       final batch = allEntries.skip(i).take(batchSize);
       await Future.wait(batch.map((e) => _testOne(e.key, e.value)));

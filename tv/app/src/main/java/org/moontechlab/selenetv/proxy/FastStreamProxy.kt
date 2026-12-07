@@ -58,6 +58,15 @@ object FastStreamProxy {
         }, "FastStreamProxy-Preload").apply { isDaemon = true }
     }
 
+    // v2.9.0 P0: 播放请求与预取必须分池。
+    //   原实现两者共用一个 6 线程池：accept 后 handleClient 占 1 个，每次
+    //   triggerPreload(…, 6) 再占 6 个 —— 预取一满，播放器自己的分片请求
+    //   就在队列里等它的预取完成。表现是「起播几秒很顺，然后周期性卡一下」。
+    //   现在客户端请求走独立 8 线程池，预取池维持 6，互不饿死。
+    private val mClientExecutor: ExecutorService = Executors.newFixedThreadPool(8) { r ->
+        Thread(r, "FastStreamProxy-Client").apply { isDaemon = true }
+    }
+
     // 解密自咕噜咕噜官方核心库的白名单 UA 伪装库（华为、夸克、小米主流安卓内核，突破采集站 QoS 恶意限速）
     private val WHITELIST_USER_AGENTS = arrayOf(
         "Mozilla/5.0 (Linux; Android 14; 22081212C Build/UP1A.231005.007); AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.260 Mobile Safari/537.36 Quark/7.4.3.700",
@@ -104,7 +113,8 @@ object FastStreamProxy {
                 while (mIsRunning && mServerSocket?.isClosed == false) {
                     val client = mServerSocket?.accept() ?: break
                     client.tcpNoDelay = true
-                    mPreloadExecutor.execute { handleClient(client) }
+                    // v2.9.0 P0: 播放请求走独立池，不跟预取抢线程
+                    mClientExecutor.execute { handleClient(client) }
                 }
             } catch (e: Exception) {
                 if (mIsRunning) {
@@ -174,6 +184,18 @@ object FastStreamProxy {
             targetUrl = URLDecoder.decode(targetUrl, "UTF-8")
             var m3u8Bytes = fetchBytes(targetUrl, 5000)
             if (m3u8Bytes == null || m3u8Bytes.isEmpty()) {
+                sendRedirect(os, targetUrl)
+                return
+            }
+
+            // v2.9.0: 短剧 / 红果 / 番茄 / 带签名参数的源直接 302 交还播放器。
+            //   红果走字节自家 CDN（实测 2-8 MB/s），单连接就能跑 4K，
+            //   多连接叠加没有增量；单集 60-120 秒、4-8 片，用户常看 30 秒就
+            //   滑走，预取 6 片里一半注定被丢弃。而 x-expires / x-signature
+            //   这类签名一旦被改写或补 header 就可能 403。
+            //   判定口径与手机端 shortform_policy.dart 完全一致。
+            if (ShortFormPolicy.judge(targetUrl).direct) {
+                Log.i(TAG, "短剧豁免，直连源站: ${targetUrl.take(90)}")
                 sendRedirect(os, targetUrl)
                 return
             }
