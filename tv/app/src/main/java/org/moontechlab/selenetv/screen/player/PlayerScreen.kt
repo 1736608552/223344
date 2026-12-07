@@ -253,7 +253,19 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         if (!controller.hasStarted) return
         val src = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
         val dur = if (controller.durationMs > 0) controller.durationMs else launch.durationMs
-        src?.let { reporter.save(it, launch.title, currentEpisode, controller.positionMs, dur, force = force) }
+        src?.let {
+            reporter.save(
+                it,
+                launch.title,
+                currentEpisode,
+                controller.positionMs,
+                dur,
+                force = force,
+                // 历史回查用采集站自己的标题：记录里的 title 是 hero（豆瓣）标题，
+                //   拿它去搜采集站会因别名差异 0 命中（详见 PlayProgress.buildRecord 注释）。
+                searchTitle = it.title,
+            )
+        }
     }
 
     fun togglePlay() {

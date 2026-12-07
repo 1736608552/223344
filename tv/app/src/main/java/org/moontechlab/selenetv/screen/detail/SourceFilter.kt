@@ -1,6 +1,7 @@
 package org.moontechlab.selenetv.screen.detail
 
 import org.moontechlab.selenetv.model.SearchResult
+import org.moontechlab.selenetv.model.normalizeTitleForMatch
 import org.moontechlab.selenetv.model.titlesMatch
 
 /**
@@ -53,4 +54,52 @@ object SourceFilter {
         val yearOk = yearsCompatible(result.year, year)
         return titleOk && yearOk
     }
+
+    /**
+     * 历史 / 收藏入口专用：标题宽松匹配（v2.9.10）。
+     *
+     * 背景：播放记录里存的是 **hero 标题**（豆瓣/TMDB 那一套），而采集站的 `vod_name`
+     * 是另一套命名习惯 —— 前者常带系列前缀与副标题连接符，后者常省略：
+     *   记录：`盗墓笔记之怒海潜沙&秦岭神树`  采集站：`怒海潜沙&秦岭神树`
+     * 旧逻辑用 [matchesByTitleYear]（归一化后**严格相等**）过滤，于是从历史进入时
+     * 「已检 12/21 站 · 命中 0 源」—— 站点明明返回了这部剧，全被过滤器丢掉；
+     * 顺带连 tier2（>=2 个源认同同一 doubanId）也拿不到 → 没有 hero 剧照 →
+     * 只剩小海报 + 空白背景。两个症状是同一个根因。
+     *
+     * 分级判据（全部要求年份兼容，防止「扫黑风暴」串到「扫黑风暴 2」）：
+     *  1. 归一化后严格相等（含「第一季」等价）—— 最强
+     *  2. 互相包含且长度比 >= 0.6 —— 修掉「前缀/副标题缺失」，同时把
+     *     「龙餐馆」⊂「欢迎光临龙餐馆」（比 0.43）挡在外面
+     *  3. 分隔符切段后共同段 >= 2 —— 修掉「盗墓笔记之怒海潜沙&秦岭神树」这种多段标题
+     *
+     * 刻意**不**做「模糊相似度」：宁缺毋滥，串片的代价远大于少一个源；
+     * 真正强匹配由调用方用 `source+id` 直接注入，不走本函数。
+     */
+    fun matchesHistory(
+        result: SearchResult,
+        title: String,
+        year: String,
+    ): Boolean {
+        if (!yearsCompatible(result.year, year)) return false
+        val a = normalizeTitleForMatch(result.title)
+        val b = normalizeTitleForMatch(title)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (titlesMatch(result.title, title)) return true
+
+        val shorter = if (a.length <= b.length) a else b
+        val longer = if (a.length <= b.length) b else a
+        if (longer.contains(shorter) && shorter.length * 10 >= longer.length * 6) return true
+
+        val segsA = splitTitleSegments(a)
+        val segsB = splitTitleSegments(b)
+        val common = segsA.intersect(segsB).count { it.length >= 2 }
+        return common >= 2
+    }
+
+    /** 标题分段：按「&＆：:-－·｜|/，,」与「之」切，丢掉过短碎片。 */
+    private fun splitTitleSegments(normalized: String): Set<String> =
+        normalized.split('&', '＆', '：', ':', '-', '－', '·', '｜', '|', '/', '，', ',', '、', '之')
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .toSet()
 }

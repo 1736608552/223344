@@ -118,7 +118,8 @@ jobs:
           ./gradlew :app:compileStandardTvReleaseKotlin --stacktrace
 
       # v2.9.4：更新链路是纯逻辑，必须用单测把「已发布 tag 压过 pubspec」这条硬规则钉住。
-      - name: Update logic unit tests (TV)
+      # v2.9.10：新增历史入口标题匹配（SourceFilterHistoryMatchTest）。
+      - name: TV unit tests (update / hls / history match)
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:+UseG1GC"
         run: |
@@ -126,29 +127,38 @@ jobs:
           # `--tests` 是白名单：漏掉一个类，它就只被编译、断言一条都不跑，
           # 而 Gradle 仍然 BUILD SUCCESSFUL —— v2.9.9 的 HlsMasterDetectTest
           # 第一次接进来就踩了这个坑（日志里 compile 通过、test 任务成功，
-          # 但那个类的断言一次都没执行）。故显式列全，并在下面复核报告。
+          # 但那个类的断言一次都没执行）。故显式列全，并在下面逐个复核报告。
           ./gradlew :app:testStandardTvDebugUnitTest \
             --tests "org.moontechlab.selenetv.service.UpdateLogicTest" \
             --tests "org.moontechlab.selenetv.proxy.HlsMasterDetectTest" \
+            --tests "org.moontechlab.selenetv.screen.detail.SourceFilterHistoryMatchTest" \
             --stacktrace
 
           # 断言没跑 == 没有断言。绿灯只证明 Gradle 没报错，不证明用例执行过。
           REPORT=app/build/test-results/testStandardTvDebugUnitTest
-          XML=$(find "$REPORT" -name '*HlsMasterDetectTest.xml' -print -quit 2>/dev/null || true)
-          if [ -z "$XML" ]; then
-            echo "::error::HlsMasterDetectTest 未被执行（测试报告缺失），--tests 白名单可能写错"
-            find "$REPORT" -name '*.xml' -print 2>/dev/null | head -20
-            exit 1
-          fi
-          if grep -q '<failure' "$XML"; then
-            echo "::error::HlsMasterDetectTest 存在失败用例"
-            cat "$XML"
-            exit 1
-          fi
-          COUNT=$(grep -o 'tests="[0-9]*"' "$XML" | head -1 | grep -o '[0-9]*')
-          echo "HlsMasterDetectTest 已执行: ${COUNT} 个用例"
-          if [ "$COUNT" != "5" ]; then
-            echo "::error::HlsMasterDetectTest 用例数应为 5，实际 ${COUNT}"
-            cat "$XML"
-            exit 1
-          fi
+          fail=0
+          for spec in "HlsMasterDetectTest:5" "SourceFilterHistoryMatchTest:7"; do
+            NAME="${spec%%:*}"
+            WANT="${spec##*:}"
+            XML=$(find "$REPORT" -name "*${NAME}.xml" -print -quit 2>/dev/null || true)
+            if [ -z "$XML" ]; then
+              echo "::error::${NAME} 未被执行（测试报告缺失），--tests 白名单可能写错"
+              find "$REPORT" -name '*.xml' -print 2>/dev/null | head -20
+              fail=1
+              continue
+            fi
+            if grep -q '<failure' "$XML"; then
+              echo "::error::${NAME} 存在失败用例"
+              cat "$XML"
+              fail=1
+              continue
+            fi
+            COUNT=$(grep -o 'tests="[0-9]*"' "$XML" | head -1 | grep -o '[0-9]*')
+            echo "${NAME} 已执行: ${COUNT} 个用例"
+            if [ "$COUNT" != "$WANT" ]; then
+              echo "::error::${NAME} 用例数应为 ${WANT}，实际 ${COUNT}"
+              cat "$XML"
+              fail=1
+            fi
+          done
+          exit $fail

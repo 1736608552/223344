@@ -17,7 +17,15 @@ object PlayProgress {
         return proxyUrl + URLEncoder.encode(rawUrl, "UTF-8")
     }
 
-    /** 由当前源 + 进度构造播放记录。play_time/total_time 单位为秒（MoonTV 约定）。 */
+    /**
+     * 由当前源 + 进度构造播放记录。play_time/total_time 单位为秒（MoonTV 约定）。
+     *
+     * [title] 是 hero（豆瓣/TMDB）标题，用于展示；
+     * [searchTitle] 是**采集站 vod_name**，专门留给「历史记录 → 详情页」回查用。
+     * 两者**必须分开**：v2.9.10 之前 searchTitle 直接等于 title，等于把豆瓣标题
+     * 回灌给采集站去搜，遇到「盗墓笔记之怒海潜沙&秦岭神树」vs「怒海潜沙&秦岭神树」
+     * 这种别名差异就是 0 命中 —— 历史页因此既没有源也没有 hero 剧照。
+     */
     fun buildRecord(
         source: SearchResult,
         title: String,
@@ -25,6 +33,7 @@ object PlayProgress {
         positionMs: Long,
         durationMs: Long,
         nowMs: Long = System.currentTimeMillis(),
+        searchTitle: String = "",
     ): PlayRecord = PlayRecord(
         id = source.id,
         source = source.source,
@@ -37,7 +46,7 @@ object PlayProgress {
         playTime = positionMs / 1000,
         totalTime = durationMs / 1000,
         saveTime = nowMs,
-        searchTitle = title,
+        searchTitle = searchTitle.ifBlank { title },
     )
 
     /** 是否应保存：<1s 一律不存（含强制）；满 1s 后强制必存；否则需距上次≥10s 且位置有变化。 */

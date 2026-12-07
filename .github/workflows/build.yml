@@ -359,7 +359,9 @@ jobs:
   release:
     name: release
     needs: [build-android, build-ios, build-windows, build-tv]
-    if: always() && (needs.build-android.result == 'success' || needs.build-ios.result == 'success' || needs.build-windows.result == 'success' || needs.build-tv.result == 'success')
+    # 无论前面哪个 job 失败都进入本 job：先跑「全平台闸」，把缺的平台显式报出来，
+    # 而不是让一个少件的 Release 静默发出去（v2.9.9 就因此被读成「只有车机版」）。
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -370,8 +372,37 @@ jobs:
         with:
           path: downloaded_artifacts
 
-      # v2.7.99: 以前 iOS job 静默死掉时，Release 照样发出去、只是少一个 IPA，很难发现。
-      #   这里把四端的 job 结果和实际拿到的产物对一遍，缺 IPA 时打 warning annotation。
+      # 全平台闸（v2.9.10）：发版必须五端齐活 —— 安卓手机 / iOS / Windows PC / TV / 车机。
+      #
+      #   以前这里只在缺 IPA 时打一条 warning，Release 照样发出去，于是少平台的版本
+      #   看起来「只有车机版」「怎么没编译 TV」。现在改为硬失败：任一平台 job 没成功
+      #   就终止，不发半套。
+      #
+      #   注意：本 workflow 由 tag 触发，**不带任何 paths 过滤** —— 只要打 tag，
+      #   五端一律重新编译，与本次改动有没有碰到 TV / 车机 / PC / iOS 无关。
+      - name: Enforce all-platform gate
+        env:
+          ANDROID_RESULT: ${{ needs.build-android.result }}
+          IOS_RESULT: ${{ needs.build-ios.result }}
+          WINDOWS_RESULT: ${{ needs.build-windows.result }}
+          TV_RESULT: ${{ needs.build-tv.result }}
+        run: |
+          set -euo pipefail
+          echo "平台 job 结果：android=$ANDROID_RESULT ios=$IOS_RESULT windows=$WINDOWS_RESULT tv=$TV_RESULT"
+          missing=()
+          [ "$ANDROID_RESULT" = "success" ] || missing+=("android(手机端 APK)")
+          [ "$IOS_RESULT"     = "success" ] || missing+=("ios(苹果 IPA)")
+          [ "$WINDOWS_RESULT" = "success" ] || missing+=("windows(PC ZIP)")
+          [ "$TV_RESULT"      = "success" ] || missing+=("tv(TV + 车机 APK)")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=全平台发布闸未通过::以下平台未构建成功，本次拒绝发布：${missing[*]}"
+            exit 1
+          fi
+          echo "五端 job 全部成功，继续校验实际产物。"
+
+      # 产物清单闸：job 成功 ≠ 资产齐全（例如某个 flavor 没打出来、cp 选错目录）。
+      #   资产名是**客户端更新器的合同**（`LunaTV-Mobile-*` / `LunaTV-TV-*` / `LunaTV-Car-*`），
+      #   必须与 UpdateLogic.selectAsset、version_service._matchAssetForPlatform 一致。
       - name: Verify artifact coverage
         if: always()
         env:
@@ -380,14 +411,38 @@ jobs:
           WINDOWS_RESULT: ${{ needs.build-windows.result }}
           TV_RESULT: ${{ needs.build-tv.result }}
         run: |
+          set -euo pipefail
           echo "job 结果：android=$ANDROID_RESULT ios=$IOS_RESULT windows=$WINDOWS_RESULT tv=$TV_RESULT"
           echo "实际下载到的产物："
           find downloaded_artifacts -type f \( -name "*.apk" -o -name "*.ipa" -o -name "*.zip" \) -exec ls -lh {} + 2>/dev/null || echo "(无)"
-          if [ -z "$(find downloaded_artifacts -type f -name '*.ipa' 2>/dev/null)" ]; then
-            echo "::warning title=iOS 产物缺失::ios job 结果=${IOS_RESULT}，本次 Release 不含 IPA。请检查 macos runner 标签是否仍受支持。"
+
+          # 每个平台至少要有一个匹配的资产；名字规则不许改（改了客户端就选不到包）。
+          need() {  # $1=标签  $2=find glob
+            local hit
+            hit=$(find downloaded_artifacts -type f -name "$2" 2>/dev/null | head -n1)
+            if [ -z "$hit" ]; then
+              echo "::error title=产物缺失::$1 未找到（匹配 $2）"
+              return 1
+            fi
+            echo "  ✓ $1 → $(basename "$hit")"
+          }
+          fail=0
+          need "手机端 APK"       "LunaTV-Mobile-*.apk"        || fail=1
+          need "苹果端 IPA"       "LunaTV-Mobile-*.ipa"        || fail=1
+          need "PC 端 ZIP"        "LunaTV-PC-*.zip"            || fail=1
+          need "TV 端 APK(arm64)" "LunaTV-TV-*-arm64-v8a.apk"  || fail=1
+          need "TV 端 APK(v7a)"   "LunaTV-TV-*-armeabi-v7a.apk"|| fail=1
+          need "TV 端 APK(hisense)" "LunaTV-TV-*-hisense.apk"  || fail=1
+          need "车机端 APK(arm64)"  "LunaTV-Car-*-arm64-v8a.apk"  || fail=1
+          need "车机端 APK(v7a)"    "LunaTV-Car-*-armeabi-v7a.apk"|| fail=1
+          if [ "$fail" -ne 0 ]; then
+            echo "::error title=发布产物不全::五端资产缺件，拒绝发布（避免发出「只有某个平台」的版本）"
+            exit 1
           fi
+          echo "九件产物齐全。"
 
       - name: Create or Update GitHub Release
+        if: needs.build-android.result == 'success' && needs.build-ios.result == 'success' && needs.build-windows.result == 'success' && needs.build-tv.result == 'success'
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           PUBLIC_REPO: ${{ github.repository }}
@@ -428,7 +483,38 @@ jobs:
           # 实时提取当前版本的真实修复日记生成发布说明 (优先读取 .github/changelogs.json 与 FIXLOG.md)
           python3 .github/scripts/generate_release_notes.py "${TAG}"
 
-          TITLE="LunaTV Mobile ${TAG}"
+          # 五端产物清单直接写进发布说明：一张表看清这次发了哪些端、各自多大。
+          #   以前标题写死「LunaTV Mobile」+ 资产按字母序排列（Car 排在 TV 前面），
+          #   结果一条完整的 Release 被读成「只有车机版」「没编译 TV」。
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 本次发布产物（五端齐全）"
+            echo ""
+            echo "| 平台 | 资产 | 大小 |"
+            echo "|---|---|---:|"
+            for f in release_dist/*; do
+              b=$(basename "$f")
+              case "$b" in
+                SHA256SUMS.txt) continue ;;
+                LunaTV-Mobile-*.apk)   p="安卓手机端" ;;
+                LunaTV-Mobile-*.ipa)   p="苹果 iOS" ;;
+                LunaTV-PC-*.zip)       p="Windows PC" ;;
+                LunaTV-TV-*-hisense.apk) p="TV · 海信渠道" ;;
+                LunaTV-TV-*)           p="TV（遥控器）" ;;
+                LunaTV-Car-*)           p="车机（触摸屏）" ;;
+                *)                      p="其他" ;;
+              esac
+              printf '| %s | `%s` | %.1f MB |\n' "$p" "$b" "$(awk "BEGIN{printf \"%.1f\", $(stat -c%s "$f")/1048576}")"
+            done
+          } >> release_notes.md
+          echo "--- release_notes.md 尾部 ---"
+          tail -n 24 release_notes.md
+
+          # 标题必须体现「五端」：TV 更新弹窗直接显示 release.name（UpdateLogic.kt:111），
+          # 写成 Mobile 会让人以为只发手机版。
+          TITLE="LunaTV ${TAG} · 安卓/iOS/PC/TV/车机"
 
           # 专用在线更新分发中心：构建产物仅发布至 1736608552/LunaTV-Release，源仓库 223344 不发布
           TARGET_REPOS=("1736608552/LunaTV-Release")

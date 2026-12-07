@@ -24,12 +24,16 @@ class PlayProgressReporter {
         positionMs: Long,
         durationMs: Long,
         force: Boolean,
+        /** 采集站 vod_name（历史回查关键词）。空则回退到 [title]。 */
+        searchTitle: String = "",
     ) {
         val now = System.currentTimeMillis()
         if (!PlayProgress.shouldSave(force, positionMs, lastSavedPositionMs, now - lastSaveAtMs)) return
         lastSavedPositionMs = positionMs
         lastSaveAtMs = now
-        val record = PlayProgress.buildRecord(source, title, episodeIndex, positionMs, durationMs, now)
+        val record = PlayProgress.buildRecord(
+            source, title, episodeIndex, positionMs, durationMs, now, searchTitle,
+        )
         scope.launch {
             try {
                 Repositories.userData().savePlayRecord(record)

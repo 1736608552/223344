@@ -126,7 +126,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     fun accept(result: SearchResult): Boolean = when (entry) {
         is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, entry.year)
         is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
-        is DetailEntry.History -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
+        // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
+        //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
+        is DetailEntry.History -> SourceFilter.matchesHistory(result, entry.title, entry.year)
         is DetailEntry.SearchAggregate -> false
     }
 
@@ -209,6 +211,40 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                 state = state.copy(sourcesComplete = true)
             }
             else -> {
+                // 0) 历史 / 收藏入口：先用 source+id 精确补齐这一条，不等标题搜索（v2.9.10）。
+                //
+                //   记录本身就带着"哪个源的第几号片"，这是比标题强得多的标识；旧逻辑把这条
+                //   保底补齐放在 SearchEvent.Complete 之后，并且还要过一遍严格标题校验 ——
+                //   而记录里存的是 hero 标题、详情接口返回的是 vod_name，两者不等就直接被丢掉。
+                //   结果：明明存着 source+id，历史页却一片源都出不来，起播入口等于不存在。
+                //   现在置注入，页面首帧就有 1 个可播源 + 封面；标题搜索只用来补充其余源，
+                //   且它带来的 doubanId 会让 tier2 成立 → hero 大海报随之出现。
+                //
+                //   用 scope.launch 并发而非顺序 await：死链源要 12s 才超时，
+                //   顺序执行会把标题搜索也一起拖住，等于整页白等。
+                if (entry is DetailEntry.History) {
+                    val historyEntry = entry
+                    scope.launch {
+                        val localDetail = DownstreamService.getDetailBySourceId(
+                            historyEntry.source,
+                            historyEntry.id,
+                        )
+                        if (localDetail != null && localDetail.episodes.isNotEmpty()) {
+                            // 只补 source+id 这一条：id 是强标识，不做标题校验
+                            rawResults = SearchService.deduplicateResults(rawResults + localDetail)
+                            Log.d(
+                                "DetailFallback",
+                                "历史入口直取 source=${historyEntry.source} id=${historyEntry.id} -> " +
+                                    "${localDetail.title}(${localDetail.episodes.size}集)",
+                            )
+                        } else {
+                            Log.w(
+                                "DetailFallback",
+                                "历史入口直取失败 source=${historyEntry.source} id=${historyEntry.id}（仅靠标题搜索）",
+                            )
+                        }
+                    }
+                }
                 SearchService.stopSearch()
                 val query = when (entry) {
                     is DetailEntry.History -> entry.searchTitle.ifBlank { entry.title }
@@ -237,17 +273,18 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                             }
                             is SearchEvent.Progress -> state = state.copy(sourcesProgress = event.progress)
                             is SearchEvent.Complete -> {
-                                // 播放记录/收藏夹（带 source+id）：标题搜索未命中该具体源时，
-                                // 用 source+id 精确补齐这一条加入结果集，保证保存的源始终可播。
-                                // 必须校验标题一致性，防止拉入完全无关的片源（如把扫黑风暴补齐到龙餐馆中）
+                                // 播放记录/收藏夹（带 source+id）：这里只做二次兜底 ——
+                                //   第一步（effect 开头）直取失败时再试一次，可能是瞬时网络问题。
+                                //   v2.9.10 起不再对它做标题校验：source+id 是强标识，
+                                //   采信采集站自己的 vod_name 比拿 hero 标题去比更可信
+                                //   （旧代码正是在这里用严格标题相等把「盗墓笔记之怒海潜沙&秦岭神树」
+                                //    与「怒海潜沙&秦岭神树」判成两部片，唯一存着的源也被丢掉）。
                                 if (entry is DetailEntry.History &&
                                     rawResults.none { it.source == entry.source && it.id == entry.id }
                                 ) {
                                     val detail = DownstreamService.getDetailBySourceId(entry.source, entry.id)
                                     Log.d("DetailFallback", "补齐 source=${entry.source} id=${entry.id} -> ${detail?.let { "${it.title}(${it.episodes.size}集)" } ?: "null"}")
-                                    if (detail != null && detail.episodes.isNotEmpty() &&
-                                        SourceFilter.matchesByTitleYear(detail, entry.title, entry.year)
-                                    ) {
+                                    if (detail != null && detail.episodes.isNotEmpty()) {
                                         rawResults = SearchService.deduplicateResults(rawResults + detail)
                                     }
                                 }
@@ -267,11 +304,13 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     LaunchedEffect(rawResults, state.sourcesComplete, entry) {
         val displayed = when (entry) {
             is DetailEntry.History -> {
-                // 从播放记录/收藏夹进入：直接按标题/年份兼容匹配全量已命中源，避免聚合拆组丢失其余十几个源，
-                // 并把入口对应的源(source+id)稳定排到首位。
+                // 从播放记录/收藏夹进入：按「宽松标题匹配」保留全量已命中源，避免聚合拆组丢失其余十几个源；
+                //   入口对应的源(source+id) 是强标识 —— 无论标题如何都必须保留，并稳定排到首位。
                 val entryKey = "${entry.source}+${entry.id}"
-                rawResults.filter { SourceFilter.matchesByTitleYear(it, entry.title, entry.year) }
-                    .sortedByDescending { sourceKey(it) == entryKey }
+                rawResults.filter {
+                    sourceKey(it) == entryKey ||
+                        SourceFilter.matchesHistory(it, entry.title, entry.year)
+                }.sortedByDescending { sourceKey(it) == entryKey }
             }
             else -> rawResults.filter {
                 when (entry) {
@@ -775,7 +814,8 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             playTime = rec.playTime,
             totalTime = rec.totalTime,
             saveTime = System.currentTimeMillis(),
-            searchTitle = state.heroInfo?.title?.takeIf { it.isNotBlank() } ?: rec.searchTitle,
+            // 回查关键词用目标源自己的 vod_name，不用 hero 标题（见 PlayProgress.buildRecord）
+            searchTitle = target.title.ifBlank { state.heroInfo?.title ?: rec.searchTitle },
         )
         state = state.copy(playRecords = state.playRecords + (targetKey to migrated))
         // 迁移后当前源有记录 →「迁移记录」消失、「继续」接管 primaryFocus，重组稳定后把焦点改派给它
