@@ -20,6 +20,19 @@
 //   入口 → master → variant → EXT-X-KEY → EXT-X-MAP → 分片(Range/整片/chunked)
 // 任何一环拿不到正确字节，断言即失败。
 //
+// ★ v2.9.9 补的第 [8] 组：**混合清单**
+// ---------------------------------------------------------------------------
+// 教训：探针此前 32 条全绿，却漏掉了 v2.9.8 上「能播但满屏 warn」的真 bug。
+// 原因不是断言写得松，而是**仿真源站比真实源站"干净"**：
+//   真实的叶子清单一定有 `#EXT-X-MEDIA-SEQUENCE:0`，而探针的 variantPlaylist 没有。
+//   于是 `text.contains('#EXT-X-MEDIA')` 这类「全文找 master 标志」的写法，
+//   在探针里永远不触发，在真机上 100% 触发（每份叶子清单都会命中的那种 100%）。
+// 现在 variantPlaylist 带回 MEDIA-SEQUENCE，并新增 /cdn3 混合清单
+// （MEDIA-SEQUENCE + EXT-X-MEDIA 音轨 + EXT-X-STREAM-INF 后跟 .ts + 多条 .ts），
+// 把「路由分类会不会把分片送进清单门」变成可断言的事实。
+//
+// 建模原则：仿真源站要"脏"到和真源一样，否则绿灯只证明探针自己假。
+//
 // 运行：dart run tool/proxy_realworld_probe.dart
 
 import 'dart:async';
@@ -75,16 +88,60 @@ v1/index?$kSig
 v2/index.m3u8?$kSig
 ''';
 
+/// media playlist（叶子清单）。
+///
+/// ★ v2.9.9：这里必须带 `#EXT-X-MEDIA-SEQUENCE` —— 真实源的叶子清单一条不落。
+///   而 v2.9.7 的 master 判定写的是 `text.contains('#EXT-X-MEDIA')`，
+///   于是**每一份叶子清单都会被判成 master**（MEDIA-SEQUENCE 里含 MEDIA），
+///   所有 `.ts` 被包成 `/m.m3u8`。
+///   探针此前没有这一行，所以 32 条断言全绿却没抓到那个 bug —— 这是探针的
+///   建模盲区（仿真源站比真实源站"干净"），补上后这条链才真正被覆盖。
 String variantPlaylist() => '''
 #EXTM3U
 #EXT-X-VERSION:7
 #EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-PLAYLIST-TYPE:VOD
 #EXT-X-MAP:URI="init.mp4?$kSig"
 #EXT-X-KEY:METHOD=AES-128,URI="key.bin?$kSig"
 #EXTINF:4.000,
 seg0.ts
 #EXTINF:4.000,
 seg1.ts
+#EXT-X-ENDLIST
+''';
+
+/// 「混合清单」：v2.9.8 那份 569 片的源就是这个形态。
+///
+/// 同一条文本里既有 `#EXT-X-MEDIA`（音轨声明，URI 指向子清单）
+/// 又有 `#EXT-X-STREAM-INF`（码率标注，但**后面跟的是 .ts**，打包器写错），
+/// 主体是几百条 `.ts` 分片。任何「全文 contains 判 master」的做法都会把它整份
+/// 当 master，把所有分片包成清单路由。
+String mixedPlaylist() => '''
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="中文",DEFAULT=YES,URI="audio.m3u8?$kSig"
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1920x1080,AUDIO="aud"
+p0.ts
+#EXTINF:4.000,
+p0.ts
+#EXTINF:4.000,
+p1.ts
+#EXTINF:4.000,
+p2.ts
+#EXT-X-ENDLIST
+''';
+
+/// 音轨子清单（EXT-X-MEDIA 的 URI 指向它，必须走 /m）。
+String audioPlaylist() => '''
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:0
+#EXTINF:4.000,
+a0.ts
 #EXT-X-ENDLIST
 ''';
 
@@ -234,6 +291,48 @@ class Origin {
         res.add(data.sublist(off, end));
         await res.flush();
       }
+      await res.close();
+      return;
+    }
+
+    // ---- /cdn3：混合清单（v2.9.8 那份 569 片的源）----
+    //
+    //   复现真源的关键：叶子清单里同时出现 `#EXT-X-MEDIA-SEQUENCE`、
+    //   `#EXT-X-MEDIA:` 音轨声明、`#EXT-X-STREAM-INF` 和上百条 `.ts`。
+    //   路由判定只要用「全文 contains 找 master 标志」，这里就必错。
+    if (uri.path == '/cdn3/index.m3u8') {
+      logIt('mixed gzip (media-sequence + EXT-X-MEDIA + ts)');
+      final body = gzipText(mixedPlaylist());
+      res.statusCode = 200;
+      res.headers.contentType = ContentType('application', 'vnd.apple.mpegurl');
+      res.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+      res.headers.contentLength = body.length;
+      res.add(body);
+      await res.close();
+      return;
+    }
+
+    if (uri.path == '/cdn3/audio.m3u8') {
+      logIt('audio variant gzip');
+      final body = gzipText(audioPlaylist());
+      res.statusCode = 200;
+      res.headers.contentType = ContentType('application', 'vnd.apple.mpegurl');
+      res.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+      res.headers.contentLength = body.length;
+      res.add(body);
+      await res.close();
+      return;
+    }
+
+    if (uri.path.startsWith('/cdn3/') && uri.path.endsWith('.ts')) {
+      final name = uri.pathSegments.last;
+      final idx = name.startsWith('a') ? 40 : 20 + int.parse(name.substring(1, 2));
+      final data = segBytes(idx, 96 * 1024);
+      logIt('$name len=${data.length} range=${req.headers.value('range') ?? '-'}');
+      res.statusCode = 200;
+      res.headers.contentType = ContentType('video', 'mp2t');
+      res.headers.contentLength = data.length;
+      res.add(data);
       await res.close();
       return;
     }
@@ -485,6 +584,79 @@ Future<void> main() async {
   final stats = await sim.get('http://127.0.0.1:${proxy.port}/__stats');
   check('/__stats 可读', stats.status == 200 && stats.text.contains('"playlist"'),
       'status=${stats.status}');
+
+  // ---- 8. 混合清单：v2.9.8 「能播但满屏 warn」的形态
+  //
+  //   用户侧日志（v2.9.8 实机）：
+  //     playlist 重写完成 569 片 | ... out=101991B
+  //     非 m3u8 内容，按媒体中继 | .../plist0.ts ct=video/mp2t     ×5
+  //     stats: playlist=6 segment=0 hit=0 miss=0
+  //   画面能出来（v2.9.3 的中继兜底），但分片缓存、预取、命中率全部失效。
+  //   根因是 `contains('#EXT-X-MEDIA')` 命中 `#EXT-X-MEDIA-SEQUENCE`。
+  stdout.writeln('\n[8] 混合清单（MEDIA-SEQUENCE + EXT-X-MEDIA + 多条 .ts）');
+  final s0 = jsonDecode(
+      (await sim.get('http://127.0.0.1:${proxy.port}/__stats')).text)
+      as Map<String, dynamic>;
+  final pBefore = (s0['playlist'] as num? ?? 0).toInt();
+  final segBefore = (s0['segment'] as num? ?? 0).toInt();
+
+  final mixedEntry =
+      proxy.playlistUrlFor('${origin.base}/cdn3/index.m3u8?$kSig');
+  check('混合清单入口被接管且可推断 HLS',
+      mixedEntry != null && inferContentType(mixedEntry) == 'HLS',
+      'entry=$mixedEntry');
+  final rMixed = mixedEntry == null
+      ? _Resp(0, null, Uint8List(0))
+      : await sim.get(mixedEntry);
+  check('混合清单返回 200 且正文是清单',
+      rMixed.status == 200 && rMixed.text.trimLeft().startsWith('#EXTM3U'),
+      'status=${rMixed.status} head=${rMixed.text.length > 60 ? rMixed.text.substring(0, 60) : rMixed.text}');
+
+  final mixedUris = bareUris(rMixed.text);
+  check('混合清单的裸 URI 全部被包装', mixedUris.isNotEmpty && mixedUris.every(isAbsoluteHttp),
+      mixedUris.join(' | '));
+  // ★ 核心断言：这些是 .ts 分片，绝不能走清单路由。
+  //   走 /m 会让每片都先被「当清单探测」再降级中继 —— 就是满屏 warn 的来源。
+  check('混合清单里的 .ts 全部走分片路由（/s），没有一条被判成子清单',
+      mixedUris.every((u) => Uri.parse(u).path == '/s'),
+      mixedUris.map((u) => Uri.parse(u).path).join(' | '));
+  check('混合清单里分片数 = 4（p0 出现两次 + p1 + p2）',
+      mixedUris.length == 4, 'count=${mixedUris.length}');
+
+  final audioUri = uriAttr(rMixed.text, '#EXT-X-MEDIA');
+  check('EXT-X-MEDIA 的 URI 仍走清单路由（/m.m3u8）且可推断 HLS',
+      audioUri != null &&
+          Uri.parse(audioUri).path.endsWith('.m3u8') &&
+          inferContentType(audioUri) == 'HLS',
+      'uri=$audioUri');
+  if (audioUri != null && isAbsoluteHttp(audioUri)) {
+    final rAudio = await sim.get(audioUri);
+    check('音轨子清单返回 200 且是清单（没被当媒体中继）',
+        rAudio.status == 200 && rAudio.text.trimLeft().startsWith('#EXTM3U'),
+        'status=${rAudio.status} ct=${rAudio.contentType} '
+            'head=${rAudio.text.length > 60 ? rAudio.text.substring(0, 60) : rAudio.text}');
+  }
+
+  if (mixedUris.isNotEmpty) {
+    final want = segBytes(20, 96 * 1024);
+    final rSeg = await sim.get(mixedUris.first);
+    check('混合清单的分片能取到正确字节（走 /s 的整条链通）',
+        rSeg.status == 200 && _eq(rSeg.bytes, want),
+        'status=${rSeg.status} ${_diffHint(rSeg.bytes, want)}');
+  }
+
+  // 统计口径：分片记在 segment 上。`segment=0` 必须只代表「真的一片都没要」，
+  // 不能再被「走错门的清单路由」占用。
+  final stats2 = await sim.get('http://127.0.0.1:${proxy.port}/__stats');
+  final js = jsonDecode(stats2.text) as Map<String, dynamic>;
+  final pAfter = (js['playlist'] as num? ?? 0).toInt();
+  final segAfter = (js['segment'] as num? ?? 0).toInt();
+  check('分片请求计入 segment（不是记在 playlist 头上）',
+      segAfter - segBefore >= 1,
+      'segment $segBefore → $segAfter');
+  check('混合清单只新增 2 次 playlist（入口 + 音轨），分片一条都没混进去',
+      pAfter - pBefore <= 2,
+      'playlist $pBefore → $pAfter（新增 ${pAfter - pBefore}）');
 
   // ---- 汇总
   sim.close();

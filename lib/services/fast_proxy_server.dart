@@ -622,6 +622,16 @@ class FastProxyServer {
       //   播放器拿到的是真字节，而不是 502；这对「以为自己是 m3u8 的 mp4 直链」
       //   以及「源站把清单换成了错误页」两种情况都成立 —— 后者播放器会自己报错，
       //   比我们伪造一份空清单更有价值。
+      //
+      // ★ v2.9.9：统计改判到「实际是什么」。
+      //   路由分类如果把分片误判进 /m（v2.9.8 那个 569 片的源就是这样），
+      //   面板上会显示 `playlist=6 segment=0` —— 而 `segment=0` 原本的含义是
+      //   「播放器一片都没要」，恰恰是最该警惕的形态。两者混淆会让下一次
+      //   排障又绕一圈。这里把刚加的 playlist 计数退回、记到 segment 上。
+      //   （若本次是从 _serveSegment 反查进来的，segment 会多算 1 次，
+      //     这个误差比「两条故障线长得一模一样」便宜得多。）
+      stats.playlistRequests--;
+      stats.segmentRequests++;
       stats.bytesUpstream += headLen;
       _log('非 m3u8 内容，按媒体中继', level: 'warn', detail: '$target ct=$contentType');
       await _relayBody(req, up, it, headChunks, contentType);
@@ -753,27 +763,76 @@ class FastProxyServer {
     await req.response.close();
   }
 
+  /// 媒体数据后缀。命中即**一定不是**清单，哪怕它出现在 `#EXT-X-STREAM-INF` 后面。
+  ///
+  /// 国内打包器有把 `.ts` 直接写在 `#EXT-X-STREAM-INF` 后面的（非法但存在），
+  /// 单看「上一行是不是 STREAM-INF」会把它判成子清单。
+  static const _mediaExts = <String>[
+    '.ts', '.m4s', '.mp4', '.m4a', '.m4v',
+    '.aac', '.mp3', '.flv', '.mkv', '.cmfv', '.cmfa',
+  ];
+
+  static bool _isMediaExt(String path) {
+    final p = path.toLowerCase();
+    for (final e in _mediaExts) {
+      if (p.endsWith(e)) return true;
+    }
+    return false;
+  }
+
+  /// 单条 URI 该走清单路由（`/m`）还是分片路由（`/s`）。
+  ///
+  /// 只回答一个问题，判据按优先级：
+  ///   1. `.m3u8` / `.m3u` 后缀 → 子清单（最可靠）
+  ///   2. 媒体后缀（.ts/.m4s/.mp4…）→ 分片（哪怕紧跟 STREAM-INF）
+  ///   3. 无后缀 → 只有紧跟 `#EXT-X-STREAM-INF` 才是子清单（`/v1/index` 这类变体）
+  ///   4. 其余 → 分片
+  ///
+  /// [afterStreamInf] 由调用方维护：读到 `#EXT-X-STREAM-INF` 置真，消费掉一条
+  /// 裸 URI 后置假（中间的注释行不清零，HLS 允许在两者之间穿插注释）。
+  static bool _isChildUri(String path, {required bool afterStreamInf}) {
+    final p = path.toLowerCase();
+    if (p.endsWith('.m3u8') || p.endsWith('.m3u')) return true;
+    if (_isMediaExt(p)) return false;
+    return afterStreamInf;
+  }
+
   /// 覆盖 HLS 全部携带 URI 的标签。少写一个，播放器就会直连源站，前面全白做。
+  ///
+  /// ★ v2.9.9：改成**逐行上下文判定**，不再用全文 `contains` 判 master。
+  ///
+  ///   v2.9.7 用
+  ///     `text.contains('#EXT-X-STREAM-INF') || text.contains('#EXT-X-MEDIA')`
+  ///   判「整份文件是不是 master」，然后 master 里所有裸 URI 一律按子清单包。
+  ///   致命点在于：**任何 media playlist 都必然含 `#EXT-X-MEDIA-SEQUENCE:0`**，
+  ///   `contains('#EXT-X-MEDIA')` 直接命中 → 整份 media playlist 被判成 master
+  ///   → 569 条 `.ts` 分片全被包成 `/m.m3u8`。
+  ///   实测形态（v2.9.8 诊断日志）：
+  ///     · `playlist 重写完成 569 片`（569 条裸 URI 全被算成片）
+  ///     · 之后每条分片请求都打出 `非 m3u8 内容，按媒体中继 ... plist0.ts ct=video/mp2t`
+  ///     · `stats: playlist=6 segment=0`（分片全记在清单头上）
+  ///   v2.9.3 的中继兜底把字节原样透传了，所以**画面能出来**，但：
+  ///     分片缓存命中率恒为 0、预取（_prefetch）彻底失效、每片多一次
+  ///     「先当清单探测 8 字节再弃用」的无用功，起播和续播都变慢。
+  ///
+  ///   现在按 HLS 规范逐条定性：
+  ///     · `#EXT-X-KEY` / `#EXT-X-SESSION-KEY` 的 URI → `/k`
+  ///     · `#EXT-X-STREAM-INF` 之后的**下一条裸 URI** → 子清单
+  ///     · `#EXT-X-MEDIA:` / `#EXT-X-I-FRAME-STREAM-INF:` / `#EXT-X-RENDITION-REPORT:`
+  ///       的 `URI=` 属性 → 子清单（规范规定，必须带冒号匹配，否则吃到 MEDIA-SEQUENCE）
+  ///     · `#EXT-X-MAP` / `#EXT-X-PART` / `#EXT-X-PRELOAD-HINT` 的 `URI=` → 媒体，按后缀
+  ///     · 其余裸 URI → 按 [_isChildUri] 判定
   String _rewritePlaylist(String text, Uri base, String group) {
     final out = StringBuffer();
     final uriAttr = RegExp(r'URI="([^"]*)"');
-
-    // ★ v2.9.7：master 清单里**每一条裸 URI 都是子清单**，与后缀无关。
-    //
-    //   旧实现按「路径是否以 .m3u8 结尾」决定路由，于是 `/v1/index` 这种
-    //   没有后缀的清晰度变体被当成**分片**（route=s）：
-    //      · 子清单被 _playClient 拉到（autoUncompress=false），gzip 字节原样推给播放器
-    //      · 播放器解析 HLS 失败，且 ExoPlayer 对这种失败不抛异常
-    //      · 界面就是黑屏 + 00:00 / 00:00，日志里什么都没有
-    //   国内采集源大量使用 `/v1/index`、`/1080p/index` 这类无后缀路径，
-    //   这条命中一次就是整集不可播 —— 与用户反馈的形态完全一致。
-    final isMaster =
-        text.contains('#EXT-X-STREAM-INF') || text.contains('#EXT-X-MEDIA');
 
     // 分片在清单里的序号。滚动预取窗口靠它定位「当前播到第几片」——
     // 咕噜咕噜那套「每播一片再拉后 6 片」全靠这个下标，没有它就退化成
     // 「只在起播时预取一次」，播到第 7 片之后全部回源，转圈照旧。
     var segIdx = 0;
+
+    // `#EXT-X-STREAM-INF` 已出现、还在等那一条 variant URI。
+    var afterStreamInf = false;
 
     for (final raw in const LineSplitter().convert(text)) {
       if (raw.trim().isEmpty) {
@@ -791,21 +850,38 @@ class FastProxyServer {
             uriAttr,
             (m) => 'URI="${_wrap(base, m[1]!, group, kind: 'k')}"',
           );
-        } else if (line.contains('URI="')) {
-          // MEDIA / I-FRAME-STREAM-INF / PART / PRELOAD-HINT / RENDITION-REPORT / MAP
-          //   master 里的 MEDIA/I-FRAME 指向的也是子清单，必须走 /m
+        } else if (line.startsWith('#EXT-X-STREAM-INF')) {
+          // 本行通常不带 URI，真正的 variant 在下一行裸 URI 上。
+          // （带 URI= 的写法不存在于标准，但换了不亏：一律按子清单。）
           line = line.replaceAllMapped(
             uriAttr,
-            (m) => 'URI="${_wrap(base, m[1]!, group, kind: isMaster ? 'm' : null)}"',
+            (m) => 'URI="${_wrap(base, m[1]!, group, kind: 'm')}"',
+          );
+          afterStreamInf = true;
+        } else if (line.startsWith('#EXT-X-I-FRAME-STREAM-INF:') ||
+            line.startsWith('#EXT-X-MEDIA:') ||
+            line.startsWith('#EXT-X-RENDITION-REPORT:')) {
+          // 这三类的 URI 属性按规范一律指向另一份清单，必须走 /m。
+          // 注意 `#EXT-X-MEDIA` 必须带冒号：media playlist 里的
+          // `#EXT-X-MEDIA-SEQUENCE:0` 若被当成 master 标志，就是 v2.9.8 的黑屏。
+          line = line.replaceAllMapped(
+            uriAttr,
+            (m) => 'URI="${_wrap(base, m[1]!, group, kind: 'm')}"',
+          );
+        } else if (line.contains('URI="')) {
+          // MAP（init segment）/ PART（低延迟分片）/ PRELOAD-HINT：
+          // 都是媒体数据，不是清单 —— 按后缀路由，不要强行 /m。
+          line = line.replaceAllMapped(
+            uriAttr,
+            (m) => 'URI="${_wrap(base, m[1]!, group)}"',
           );
         }
         out.writeln(line);
         continue;
       }
 
-      // 裸 URI 行：master 的 variant 或 media playlist 的分片。
-      //   只有「是分片」时才编号：variant 是清单地址，编号会污染预取队列。
-      //   master 里一律按子清单处理（见上面 isMaster 的注释）。
+      // 裸 URI 行：variant（子清单）或分片。只有分片才编号 ——
+      // variant 是清单地址，编号会污染预取队列（把清单当分片下）。
       final line = raw.trim();
       Uri abs;
       try {
@@ -813,12 +889,13 @@ class FastProxyServer {
       } catch (_) {
         // 单行非法（非法转义 / 乱码）：原样保留这一行，不整份报废。
         out.writeln(line);
+        afterStreamInf = false;
         continue;
       }
-      final p = abs.path.toLowerCase();
-      final isChildPlaylist = isMaster || p.endsWith('.m3u8') || p.endsWith('.m3u');
+      final child = _isChildUri(abs.path, afterStreamInf: afterStreamInf);
+      afterStreamInf = false;
       out.writeln(
-        isChildPlaylist
+        child
             ? _wrap(base, line, group, kind: 'm')
             : _wrap(base, line, group, idx: segIdx++),
       );
@@ -921,17 +998,36 @@ class FastProxyServer {
     return out.toString();
   }
 
+  /// 提取「真正的分片」绝对地址，供预取与分组表使用。
+  ///
+  /// ★ v2.9.9：与 [_rewritePlaylist] 用同一套判据（[_isChildUri]）。
+  ///
+  ///   旧实现把**所有裸 URI** 都当分片收进来，于是：
+  ///     · media playlist 里若有 `#EXT-X-MAP` 之外的清单引用，会被当分片预取；
+  ///     · 更糟的是它和 `_rewritePlaylist` 的判据不一致 ——
+  ///       重写时按 master 全包成 /m，提取时却全当分片，两个数据源各说各话，
+  ///       预取队列里的 URL 和播放器实际要的 URL 根本不是同一个口径。
+  ///   现在两条路径共用 [_isChildUri]，路由与预取不可能再分叉。
   List<String> _absoluteSegments(String text, Uri base) {
     final out = <String>[];
+    var afterStreamInf = false;
     for (final raw in const LineSplitter().convert(text)) {
       final line = raw.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
+      if (line.startsWith('#')) {
+        if (line.startsWith('#EXT-X-STREAM-INF')) afterStreamInf = true;
+        continue;
+      }
+      if (line.isEmpty) continue;
       Uri abs;
       try {
         abs = _resolveKeepQuery(base, line);
       } catch (_) {
+        afterStreamInf = false;
         continue;
       }
+      final child = _isChildUri(abs.path, afterStreamInf: afterStreamInf);
+      afterStreamInf = false;
+      if (child) continue; // 子清单不进预取队列（它不是媒体数据）
       if (abs.scheme == 'http' || abs.scheme == 'https') {
         out.add(abs.toString());
       }
