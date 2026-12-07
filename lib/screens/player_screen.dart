@@ -7047,6 +7047,17 @@ class _PlayerScreenState extends State<PlayerScreen>
             } else {
               combinedReport.writeln('127.0.0.1:${proxy.port} '
                   'degraded=${proxy.degraded}');
+              // ★ v2.9.8：把计数器也印出来。
+              //   日志只记异常，「分片到底有没有被要」在日志里是看不出来的 ——
+              //   而 v2.9.0~v2.9.7 的黑屏恰恰就是「清单拿到了、一个分片都没要」。
+              //   segment=0 与 segment>0 是两条完全不同的故障线，这一行区分它们。
+              final ps = proxy.stats;
+              combinedReport.writeln(
+                  'stats: playlist=${ps.playlistRequests} '
+                  'segment=${ps.segmentRequests} '
+                  'hit=${ps.cacheHits} miss=${ps.cacheMisses} '
+                  'outMB=${(ps.bytesServed / 1048576).toStringAsFixed(1)} '
+                  'errors=${ps.errors}');
               final pLog = proxy.recentLogText(limit: 40);
               combinedReport.writeln(pLog.isEmpty ? '(暂无事件)' : pLog);
             }
