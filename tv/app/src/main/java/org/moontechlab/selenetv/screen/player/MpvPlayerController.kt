@@ -30,7 +30,15 @@ class MpvPlayerController(
     decodeMode: AppDataService.DecodeMode,
 ) : VideoPlayer, MPVLib.EventObserver {
 
-    private val mpv: MPVLib = MPVLib.create(context)!!
+    // 原写法是 `MPVLib.create(context)!!` —— 32 位机型（armeabi-v7a）上 dlopen
+    // libmpv.so 失败时（地址空间碎片 / so 缺失），`create` 返回 null，`!!` 只会
+    // 抛一句没有上下文的 NPE，日志里根本看不出是 ABI 问题。
+    // 这里改成带 ABI/SDK 的明确异常：PlayerFactory 捕获后回退 ExoPlayer 并落盘。
+    private val mpv: MPVLib = requireNotNull(MPVLib.create(context)) {
+        "libmpv 初始化失败（MPVLib.create 返回 null）: ABI=" +
+            android.os.Build.SUPPORTED_ABIS.joinToString(",") +
+            ", sdk=${android.os.Build.VERSION.SDK_INT}"
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private var pendingUrl: String? = null

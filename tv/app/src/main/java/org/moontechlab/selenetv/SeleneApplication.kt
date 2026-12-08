@@ -37,6 +37,21 @@ class SeleneApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+
+        // ★ v2.9.12: 崩溃落盘要在一切初始化之前装上。
+        //   TV 播放链路里 Java 异常基本被 try/catch(Throwable) 吞掉，
+        //   「缓冲中闪退」要么是 native crash、要么被系统 LMK 杀，
+        //   要么就是这里漏网的未捕获异常。先把最后一种钉死，并把
+        //   ABI/位数/堆占用一起写文件，便于判断另两种。
+        org.moontechlab.selenetv.util.CrashRecorder.install(this)
+        org.moontechlab.selenetv.util.CrashRecorder.readPrevious(this)?.let { last ->
+            android.util.Log.e("SeleneApplication", "上次运行发生未捕获异常:\n$last")
+            // 塞进短剧诊断日志：播放页的「诊断报告」里能直接看到
+            org.moontechlab.selenetv.hongguo.HongguoDiagnostic.log(
+                "ERROR", "crash", "LAST_CRASH", last.take(1500),
+            )
+        }
+
         // 初始化 AppDataService
         AppDataService.init(this)
         LocalStore.init(this)
@@ -50,7 +65,8 @@ class SeleneApplication : Application(), ImageLoaderFactory {
         startRemoteControlServer()
 
         // 启动 FastStreamProxy 极速流媒体并发环回代理与智能切片引擎
-        org.moontechlab.selenetv.proxy.FastStreamProxy.start()
+        // 传 Context：让它按设备内存档位定切片池（32 位/低内存机型 32MB -> 8MB）
+        org.moontechlab.selenetv.proxy.FastStreamProxy.start(this)
 
         // 本地模式启动后台刷新订阅：不阻塞 onCreate，失败仅 toast
         if (AppDataService.isLocalModeSync()) {

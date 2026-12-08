@@ -908,9 +908,26 @@ class _PlayerScreenState extends State<PlayerScreen>
     // v1.0.53: 守门同 _disposeAndSave. phase!=playing 说明 player 已经被
     // onPopInvoked 停过, 此时 save 必出 0, 必覆盖之前存的真进度
     if (_phase != 'playing') return;
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.hidden) {
+    // ★ v2.9.12: PC 版「点一下别的空白地方就暂停」的真因就在这里。
+    //
+    //   Flutter 桌面（Windows / macOS / Linux）在**窗口失去焦点**时会发
+    //   AppLifecycleState.inactive —— 点桌面、点别的窗口、点任务栏、点
+    //   播放器窗口外的任何地方，都算失焦。原来这条分支把 inactive 和
+    //   paused / hidden 一起当「进后台」，于是无脑 _player.pause()。
+    //
+    //   桌面播放器（PotPlayer / VLC / mpv）的通行行为是：切到别的窗口继续播，
+    //   只有最小化/关闭才停。这里按平台分流：
+    //     - 桌面：只认 paused / hidden（最小化、被系统挂起）
+    //     - 移动端：保持原样（熄屏、home 键必须暂停，否则后台偷跑流量）
+    final isDesktop = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux ||
+            defaultTargetPlatform == TargetPlatform.macOS);
+    final shouldPause = state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        (!isDesktop && state == AppLifecycleState.inactive);
+
+    if (shouldPause) {
       // ★ v2.6.44: 熄屏/锁屏时暂停播放
       if (_isPlaying) {
         _player?.pause();
@@ -933,8 +950,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       //   音量指示器都不弹. 偶发 (短时间切后台 channel 没断就没事).
       //   修法: resumed 时重新 setMethodCallHandler + _enableVolumeInterception()
       //   (showSystemUI=false + setEnabled(true)), 跟进入 playing 阶段一致.
-      _volumeKeyChannel.setMethodCallHandler(_onVolumeKeyCall);
-      _enableVolumeInterception();
+      //   桌面端没有这套原生通道（MethodChannel 无实现），跳过。
+      if (!isDesktop) {
+        _volumeKeyChannel.setMethodCallHandler(_onVolumeKeyCall);
+        _enableVolumeInterception();
+      }
       if (_phase == 'playing') {
         _updateSystemUIMode();
       }

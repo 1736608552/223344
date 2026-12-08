@@ -48,7 +48,25 @@ object FastStreamProxy {
 
     private val URI_PATTERN = Pattern.compile("URI=\"([^\"]+)\"")
     private val mPlaylistSegments = ConcurrentHashMap<String, List<String>>()
-    private val mCachePool = SegmentCachePool(32 * 1024 * 1024) // 32MB 纯内存环形缓存
+
+    private const val DEFAULT_CACHE_BYTES = 32 * 1024 * 1024      // 64 位机型：32MB
+    private const val CONSTRAINED_CACHE_BYTES = 8 * 1024 * 1024   // 受限/32 位机型：8MB
+
+    /**
+     * 纯内存环形切片池。
+     *
+     * 32MB 是 64 位机型的甜点区（预取 3~4 片 + 回退复用）。
+     * 但 32 位进程（armeabi-v7a —— 小米电视等老机型）虚拟地址空间只有 3GB，
+     * 还要同时容纳 libmpv + libav*(约 21MB) 与 ExoPlayer 的堆内外缓冲；
+     * 再常驻 32MB 切片池，OOM 概率会显著抬高 —— 表现就是系统 LMK 直接杀进程，
+     * 用户看到的是「播着播着闪退」，且没有任何 FATAL EXCEPTION。
+     *
+     * 因此由 [start] 在拿到 Context 后按设备档位重建：受限机型 8MB。
+     */
+    @Volatile private var mCachePool = SegmentCachePool(DEFAULT_CACHE_BYTES)
+
+    /** 单片入池上限：受限机型 6MB，正常 12MB（1080p 的 10s 切片通常 1~3MB）。 */
+    @Volatile private var mMaxSegmentBytes = 12 * 1024 * 1024
 
     // 咕噜咕噜四大黑科技：6 路多并发 TCP 爆破线程池
     private val mPreloadExecutor: ExecutorService = Executors.newFixedThreadPool(6) { r ->
@@ -103,7 +121,23 @@ object FastStreamProxy {
     }
 
     @Synchronized
-    fun start() {
+    fun start(context: android.content.Context? = null) {
+        // 按设备内存档位定切片池大小（只在第一次拿到 Context 时算一次）
+        if (context != null) {
+            val appCtx = context.applicationContext
+            val constrained = org.moontechlab.selenetv.util.DeviceMemoryManager
+                .isConstrainedMemoryDevice(appCtx)
+            val target = if (constrained) CONSTRAINED_CACHE_BYTES else DEFAULT_CACHE_BYTES
+            if (mCachePool.maxBytes != target) {
+                mCachePool = SegmentCachePool(target)
+            }
+            mMaxSegmentBytes = if (constrained) 6 * 1024 * 1024 else 12 * 1024 * 1024
+            Log.i(
+                TAG,
+                "cache pool=${target / 1048576}MB, maxSegment=${mMaxSegmentBytes / 1048576}MB, " +
+                    "constrained=$constrained, abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")}"
+            )
+        }
         if (mIsRunning) return
         mIsRunning = true
         Thread({
@@ -485,7 +519,7 @@ object FastStreamProxy {
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             os.write(buffer, 0, bytesRead)
                             os.flush() // 立即推送给播放器内核
-                            if (totalRead + bytesRead <= 12 * 1024 * 1024) { // 单片不超过 12MB 存入缓存
+                            if (totalRead + bytesRead <= mMaxSegmentBytes) { // 单片入池上限（受限机型 6MB）
                                 bos.write(buffer, 0, bytesRead)
                             }
                             totalRead += bytesRead
@@ -628,6 +662,9 @@ object FastStreamProxy {
     }
 
     private class SegmentCachePool(private val mMaxSizeBytes: Int) {
+        /** 当前池容量（字节），供 start() 判断是否需要按设备档位重建。 */
+        val maxBytes: Int get() = mMaxSizeBytes
+
         private var mCurrentSizeBytes = 0
         private val mMap = LinkedHashMap<String, ByteArray>(32, 0.75f, true)
 
