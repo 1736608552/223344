@@ -49,33 +49,36 @@ object FastStreamProxy {
     private val URI_PATTERN = Pattern.compile("URI=\"([^\"]+)\"")
     private val mPlaylistSegments = ConcurrentHashMap<String, List<String>>()
 
-    private const val DEFAULT_CACHE_BYTES = 32 * 1024 * 1024      // 64 位机型：32MB
-    private const val CONSTRAINED_CACHE_BYTES = 8 * 1024 * 1024   // 受限/32 位机型：8MB
+    private const val DEFAULT_CACHE_BYTES = 32 * 1024 * 1024      // 标准包（v7 / arm64 通用）：32MB
+    private const val CONSTRAINED_CACHE_BYTES = 8 * 1024 * 1024   // 海信包：8MB
 
     /**
      * 纯内存环形切片池。
      *
-     * 32MB 是 64 位机型的甜点区（预取 3~4 片 + 回退复用）。
-     * 但 32 位进程（armeabi-v7a —— 小米电视等老机型）虚拟地址空间只有 3GB，
-     * 还要同时容纳 libmpv + libav*(约 21MB) 与 ExoPlayer 的堆内外缓冲；
-     * 再常驻 32MB 切片池，OOM 概率会显著抬高 —— 表现就是系统 LMK 直接杀进程，
-     * 用户看到的是「播着播着闪退」，且没有任何 FATAL EXCEPTION。
+     * 32MB 是通用机型的甜点区（预取 3~4 片 + 回退复用）。
+     * 海信/VIDAA 这类堆上限低、LMK 激进的机型，还要同时容纳 libmpv + libav*(约 21MB)
+     * 与 ExoPlayer 的堆内外缓冲，常驻 32MB 会把 OOM 概率抬高 —— 表现是 LMK 直接杀进程，
+     * 用户看到「播着播着闪退」且没有 FATAL。
      *
-     * 因此由 [start] 在拿到 Context 后按设备档位重建：受限机型 8MB。
+     * ★ v2.9.13: 档位只由渠道包决定（[org.moontechlab.selenetv.BuildConfig.SMALL_CACHE_POOL]），
+     *   **不再**按运行时设备特征判断 —— 否则某台 32 位机器命中 isConstrainedMemoryDevice，
+     *   就会把所有 armv7a 用户的缓存一起砍到 8MB，影响普通机型的回看/重试命中率。
+     *   标准包 32MB，海信包 8MB。
      */
     @Volatile private var mCachePool = SegmentCachePool(DEFAULT_CACHE_BYTES)
 
-    /** 单片入池上限：受限机型 6MB，正常 12MB（1080p 的 10s 切片通常 1~3MB）。 */
+    /** 单片入池上限：海信包 6MB，标准包 12MB（1080p 的 10s 切片通常 1~3MB）。 */
     @Volatile private var mMaxSegmentBytes = 12 * 1024 * 1024
 
     /**
-     * ★ v2.9.13 预取前视片数按档位收敛。
+     * ★ v2.9.13 预取前视片数跟随池档位。
      *
-     * 预取与播放器共用同一个切片池，而池是 LRU：受限机型池 8MB、单片上限 6MB，
+     * 预取与播放器共用同一个切片池，而池是 LRU：海信包池 8MB、单片上限 6MB，
      * 若仍按 6 片预取（1080p 每片 1.5~3MB，合计 9~18MB），预取会把播放器"下一片"
      * 顶出去 —— 于是播放器请求又变成 miss，再走源站拉一遍。净效果不是更快，
      * 而是同一片被下两次：浪费流量、抬高源站限速概率，池子却一直是满的。
-     * 所以受限机型只预取 2 片（约 3~6MB，正好装满），起播首片也只预取 1 片。
+     * 所以海信包只预取 2 片（约 3~6MB，正好装满），起播首片也只预取 1 片；
+     * 标准包池 32MB，维持 4+6。
      */
     @Volatile private var mPreloadAhead = 6
     @Volatile private var mPreloadFirst = 4
@@ -134,11 +137,13 @@ object FastStreamProxy {
 
     @Synchronized
     fun start(context: android.content.Context? = null) {
-        // 按设备内存档位定切片池大小（只在第一次拿到 Context 时算一次）
+        // 切片池档位由「渠道包」决定，不再按运行时设备特征判断：
+        //   标准包（standard，含 armv7a / arm64 普通电视、盒子）→ 32MB 池 / 12MB 单片 / 预取 4+6
+        //   海信包（hisense，applicationId 带 .hisense）      → 8MB 池 / 6MB 单片 / 预取 1+2
+        // 这样低内存策略只作用于海信这条特殊渠道，不会因为某台 32 位机器命中
+        // isConstrainedMemoryDevice 就把所有 v7 用户的缓存一起砍掉。
         if (context != null) {
-            val appCtx = context.applicationContext
-            val constrained = org.moontechlab.selenetv.util.DeviceMemoryManager
-                .isConstrainedMemoryDevice(appCtx)
+            val constrained = org.moontechlab.selenetv.BuildConfig.SMALL_CACHE_POOL
             val target = if (constrained) CONSTRAINED_CACHE_BYTES else DEFAULT_CACHE_BYTES
             if (mCachePool.maxBytes != target) {
                 mCachePool = SegmentCachePool(target)
@@ -151,7 +156,8 @@ object FastStreamProxy {
                 TAG,
                 "cache pool=${target / 1048576}MB, maxSegment=${mMaxSegmentBytes / 1048576}MB, " +
                     "preload=${mPreloadFirst}+${mPreloadAhead}, " +
-                    "constrained=$constrained, abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")}"
+                    "channel=${if (constrained) "hisense" else "standard"}, " +
+                    "abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")}"
             )
         }
         if (mIsRunning) return

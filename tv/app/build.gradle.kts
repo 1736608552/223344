@@ -53,11 +53,16 @@ android {
     productFlavors {
         create("standard") {
             dimension = "channel"
+            // v2.9.13: 切片池收紧只对海信包生效。标准包（含 armv7a/arm64 的普通电视、盒子）
+            //   一律维持 32MB 池 / 12MB 单片 / 预取 4+6，不让特殊机型的内存策略影响其他用户。
+            buildConfigField("boolean", "SMALL_CACHE_POOL", "false")
         }
         create("hisense") {
             dimension = "channel"
             applicationIdSuffix = ".hisense"
             versionNameSuffix = "-hisense"
+            // 海信/VIDAA 与需要低内存保护的机型统一走这个包：池 8MB / 单片 6MB / 预取 1+2。
+            buildConfigField("boolean", "SMALL_CACHE_POOL", "true")
         }
         create("tv") {
             dimension = "device"
