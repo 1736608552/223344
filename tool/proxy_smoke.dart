@@ -451,6 +451,68 @@ Future<void> main() async {
   );
   fo.stop();
 
+  // ------------------------------------------------------- 死 host 短路（v2.9.17）
+  //
+  // 现场（v2.9.15 实机日记）：清单在 v.gsuus.com，分片全指向已停用的
+  // gs.gszyi.com。每要一片都要付一次连接超时（5s），528 片里十几片指向它
+  // 就是白等一分钟，用户感受是「卡、没速度」，而日志里只有几条 SocketException。
+  //
+  // v2.9.17：同一 host 连续 3 次连接层失败 → 判死 60s，期间该 host 直接 302
+  // （<1ms，不再等 connect 超时）；到期自动重试，成功即解除。
+  //
+  // .invalid 是 RFC 2606 保留域名，任何 DNS 都必须回 NXDOMAIN，不会误伤真站。
+  const deadHost = 'no-such-host-for-proxy-smoke.invalid';
+  final dv = FastProxyServer(
+    preloadWindow: 0,
+    preloadAhead: 0,
+    prefetchConcurrency: 1,
+    upstreamTimeout: const Duration(milliseconds: 400),
+  );
+  await dv.start();
+  final deadProxy = dv.playlistUrlFor('http://$deadHost/index.m3u8');
+  _check('死域名仍然交给代理（未被预判豁免）', deadProxy != null);
+
+  final deadCodes = <int>[];
+  final deadMs = <int>[];
+  for (var i = 0; i < 4; i++) {
+    final sw = Stopwatch()..start();
+    final r = await rawGet(deadProxy!).timeout(const Duration(seconds: 15));
+    await r.drain<void>();
+    sw.stop();
+    deadCodes.add(r.statusCode);
+    deadMs.add(sw.elapsedMilliseconds);
+  }
+  _check('死域名 4 次全部 302（从不回 5xx）', deadCodes.every((c) => c == 302), '$deadCodes');
+
+  final dstats = await _stats(hc, dv.port);
+  _check(
+    '连续 3 次失败后 host 已判死',
+    (dstats['deadHosts'] as num) >= 1,
+    '${dstats['deadHosts']} ${dstats['deadHostList']}',
+  );
+  _check(
+    '判死后请求走短路（<300ms，不再等 5s 连接超时）',
+    deadMs.last < 300,
+    '${deadMs.last}ms（全程 $deadMs）',
+  );
+  _check(
+    '死 host 不推进熔断',
+    (dstats['failStreak'] as num) == 0,
+    '${dstats['failStreak']}',
+  );
+  _check(
+    '死 host 记在上游账上',
+    (dstats['upstreamErrors'] as num) >= 3,
+    '${dstats['upstreamErrors']}',
+  );
+  _check(
+    '死 host 不计进 errors（不是代理自身 bug）',
+    (dstats['errors'] as num) == 0,
+    '${dstats['errors']}',
+  );
+  _check('死 host 不熔断', dstats['degraded'] == false, '${dstats['degraded']}');
+  await dv.stop();
+
   busy.stop();
   await upstream.close(force: true);
 

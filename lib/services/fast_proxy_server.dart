@@ -206,6 +206,30 @@ class FastProxyServer {
 
   /// 正在预取中的 URL。没有它，每次播放命中都推进 6 片窗口，
   /// 同一片会被反复入队 —— 6 个并发播放请求就是 36 次重复下载。
+  /// ★ v2.9.17：死 host 负缓存。
+  ///
+  ///   现场（用户 13:26–13:27 日记）：一条采集源的清单在 `v.gsuus.com`，
+  ///   但分片全指向已停用的 `gs.gszyi.com`。每要一片就要付一次
+  ///   `connectionTimeout`（5s）或 TLS 握手超时，才落到 fail-open。
+  ///   528 片里只要有十几片指向这个死域名，用户就白等 1 分钟，
+  ///   表现为「卡、没速度」，而日志里只有几条 SocketException。
+  ///
+  ///   同一个 host 连续失败达到阈值后判死 60 秒：期间该 host 的请求
+  ///   直接 302（<1ms），不再等 connect 超时。到期自动重试。
+  ///   host → 到期毫秒
+  final Map<String, int> _deadHosts = <String, int>{};
+
+  /// host → 连续连接层失败次数（成功即清零）
+  final Map<String, int> _hostFails = <String, int>{};
+
+  /// 连续几次连接层失败算「这个 host 死了」。取 3：单次抖动（弱网换 IP、
+  /// CDN 边缘节点偶发拒绝）不该判死，3 次已经是稳定的不可达。
+  static const int _deadHostFailThreshold = 3;
+
+  /// 判死时长。60s 与熔断的基础冷却同量级：够跳过一个死域名的整段播放，
+  /// 又不至于源站恢复后长时间不回来。
+  static const int _deadHostTtlSec = 60;
+
   final Set<String> _prefetchInflight = <String>{};
   int _prefetchQueued = 0;
 
@@ -295,6 +319,50 @@ class FastProxyServer {
   /// 播放器主动断开（seek / 切源 / 退出）：预期行为，绝不能计入熔断。
   void _markClientAbort() {
     stats.clientAborts++;
+  }
+
+  // ------------------------------------------------------- 死 host 负缓存
+
+  /// 该 host 是否已在负缓存里（命中即短路，不再发起连接）。
+  bool _hostShortCircuited(Uri target) {
+    final until = _deadHosts[target.host];
+    if (until == null) return false;
+    if (DateTime.now().millisecondsSinceEpoch >= until) {
+      _deadHosts.remove(target.host);
+      _hostFails.remove(target.host);
+      _log('host 负缓存到期，重新尝试', level: 'info', detail: target.host);
+      return false;
+    }
+    return true;
+  }
+
+  /// 记一次「连接层失败」（DNS 失败 / connect 超时 / TLS 握手被掐）。
+  /// 连续 [_deadHostFailThreshold] 次即判死 [_deadHostTtlSec] 秒。
+  void _noteHostFailure(Uri target, Object e) {
+    final n = (_hostFails[target.host] ?? 0) + 1;
+    _hostFails[target.host] = n;
+    if (n < _deadHostFailThreshold || _deadHosts.containsKey(target.host)) {
+      return;
+    }
+    _deadHosts[target.host] =
+        DateTime.now().millisecondsSinceEpoch + _deadHostTtlSec * 1000;
+    _log(
+      'host 连续 $n 次连接失败，判死 ${_deadHostTtlSec}s'
+      '（期间该 host 直接 302，不再等连接超时）',
+      level: 'warn',
+      detail: '${target.host} | $e',
+    );
+  }
+
+  /// 连接成功：清掉该 host 的失败计数与负缓存（源站恢复了就立刻回来）。
+  void _noteHostOk(Uri target) {
+    final hadFail = _hostFails.remove(target.host) != null;
+    final wasDead = _deadHosts.remove(target.host) != null;
+    if (wasDead) {
+      _log('host 恢复，解除负缓存', level: 'info', detail: target.host);
+    } else if (hadFail) {
+      // 只清计数，不打扰日志（正常抖动）
+    }
   }
 
   /// ★ v2.9.15：fail-open —— 代理不能或不该服务这个请求时，**302 把播放器
@@ -630,6 +698,10 @@ class FastProxyServer {
           'prefetchEpoch': _prefetchEpoch,
           'warmupLeft': _warmupLeft,
           'failStreak': _consecutiveFailures,
+          // v2.9.17：被判死的 host 数量与名单。>0 说明有源站域名整体不可达，
+          //   此时「速度慢」不是代理的问题，而是那些分片本来就要直连。
+          'deadHosts': _deadHosts.length,
+          'deadHostList': _deadHosts.keys.toList(),
         });
         return;
       }
@@ -684,7 +756,10 @@ class FastProxyServer {
       //   旧实现落进下面的 catch → 计一次熔断，慢源重试 8 次就能把加速关掉。
       //   归 upstreamErrors，然后 302：播放器用自己的超时直连，通常比我们
       //   12s 的预算更耐心，这一片还能救回来。
-      stats.errors++;
+      //
+      //   ★ v2.9.17：fail-open 不再计进 stats.errors。errors 只表示「代理自身
+      //   异常」，upstreamErrors / failOpen 才是上游的事 —— 三个数各归各位，
+      //   否则面板上 errors 一直涨，用户根本分不清是谁在坏。
       _markUpstreamError();
       final ok = await _failOpen(req, target);
       _log(
@@ -692,18 +767,29 @@ class FastProxyServer {
         level: 'warn',
         detail: '$target | $e',
       );
-    } on SocketException catch (e) {
-      stats.errors++;
+    } on IOException catch (e) {
+      // ★ v2.9.17：这里必须收 IOException 而不是只收 SocketException。
+      //   SocketException（DNS 失败 / 连接被拒）、HandshakeException（TLS 被
+      //   死站点或中间件掐断）、HttpException（报文异常）都是 IOException
+      //   的子类。v2.9.15 只列了 SocketException，于是用户日记里那种
+      //   `HandshakeException: Connection terminated during handshake`
+      //   落进下面的通用 catch —— 既算「代理内部 bug」，又推进熔断。
+      //   一条指向死域名的源，8 个分片就能把整场加速关掉，症状与 404 那次
+      //   一模一样，只是换了个异常类型。
       _markUpstreamError();
+      final kind = e is HandshakeException
+          ? 'TLS 握手失败'
+          : e is SocketException
+          ? '上游连接失败'
+          : '上游 I/O 异常';
       final ok = await _failOpen(req, target);
       _log(
-        '上游连接失败，${ok ? '302 交还上游直连' : '响应已开始，仅收尾'}',
+        '$kind，${ok ? '302 交还上游直连' : '响应已开始，仅收尾'}',
         level: 'warn',
         detail: '$target | $e',
       );
     } on _UpstreamException catch (e) {
-      // 重定向环 / 上游给了不可解析的响应：源站的问题，同样 fail-open
-      stats.errors++;
+      // 重定向环 / 上游给了不可解析的响应 / 死 host 短路：源站的问题，同样 fail-open
       _markUpstreamError();
       final ok = await _failOpen(req, target);
       _log(
@@ -835,7 +921,6 @@ class FastProxyServer {
     }
     final bytes = buf.takeBytes();
     if (tooLarge) {
-      stats.errors++;
       // ★ v2.9.15：清单读到一半卡住 = **上游慢**，不是代理坏。
       //   v2.9.14 把它算代理故障（8 次慢清单就能熔断整场会话），这里改正。
       //   回 502 也是错的：播放器会判「源失效」并换源。改成 302 —— 播放器
@@ -860,7 +945,6 @@ class FastProxyServer {
       // 探针通过却仍不是清单（极少数：前 8 字节是 #EXTM3U 但主体是垃圾）
       // ★ v2.9.14：这是源站给了坏内容（登录墙 / 错误页），不是代理故障 ——
       //   若计入熔断，一个「整站都回 HTML」的源就能把代理整体关掉。
-      stats.errors++;
       _markUpstreamError();
       _lastBadPlaylist = head.length > 300 ? head.substring(0, 300) : head;
       _log(
@@ -1669,13 +1753,32 @@ class FastProxyServer {
     final hc = client ?? _playClient;
     var cur = target;
     for (var hop = 0; hop < 6; hop++) {
-      final req = await hc.getUrl(cur);
-      req.followRedirects = false;
-      // 上游身份与播放器一致：UaPool 按 host 稳定绑定，测速/播放同一身份
-      UaPool.headersFor(cur.toString()).forEach(req.headers.set);
-      if (range != null) req.headers.set(HttpHeaders.rangeHeader, range);
+      // ★ v2.9.17：该 host 已判死 → 立刻抛上游异常（<1ms），
+      //   由外层 302 fail-open 交还直连。不再付一次 5s 连接超时。
+      if (_hostShortCircuited(cur)) {
+        throw _UpstreamException('host 负缓存命中：${cur.host}');
+      }
+      HttpClientRequest req;
+      HttpClientResponse resp;
+      try {
+        req = await hc.getUrl(cur);
+        req.followRedirects = false;
+        // 上游身份与播放器一致：UaPool 按 host 稳定绑定，测速/播放同一身份
+        UaPool.headersFor(cur.toString()).forEach(req.headers.set);
+        if (range != null) req.headers.set(HttpHeaders.rangeHeader, range);
 
-      final resp = await req.close().timeout(upstreamTimeout);
+        resp = await req.close().timeout(upstreamTimeout);
+      } on IOException catch (e) {
+        // SocketException(DNS 失败 / 连接被拒) 与 HandshakeException(TLS
+        // 被中间件或死站点掐断) 都是**上游不可达**，不是代理的错。
+        _noteHostFailure(cur, e);
+        rethrow;
+      } on TimeoutException catch (e) {
+        _noteHostFailure(cur, e);
+        rethrow;
+      }
+      // 拿到响应头就算这个 host 活着（后面读 body 慢/断不算死）
+      _noteHostOk(cur);
 
       if (resp.isRedirect) {
         final loc = resp.headers.value(HttpHeaders.locationHeader);

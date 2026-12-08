@@ -6,6 +6,7 @@ import 'package:luna_tv/widgets/video_card.dart';
 import 'package:luna_tv/services/page_cache_service.dart';
 import 'package:luna_tv/utils/device_utils.dart';
 import 'package:luna_tv/utils/font_utils.dart';
+import 'package:luna_tv/utils/play_record_merge.dart';
 import 'package:luna_tv/widgets/video_menu_bottom_sheet.dart';
 import 'package:luna_tv/widgets/shimmer_effect.dart';
 
@@ -169,35 +170,14 @@ class _HistoryGridState extends State<HistoryGrid>
     }
   }
 
-  /// v1.0.48: 按"影片"分组合并
-  ///   - key 优先用 searchTitle, 为空用 title
-  ///   - 同一 key 多条记录: 取 saveTime 最新那条当代表, 全部塞 _recordSourceMap
-  ///   - 返回 (合并后列表, 影片→所有源记录的 map)
+  /// 按"影片"分组合并（v2.9.17 起委托公共实现，与 TV 端同规则）
+  ///
+  /// 合并键从 `searchTitle` 改为 `title`：v2.9.17 起记录里的 `title` 是
+  /// 豆瓣/TMDB/聚合入口的跨源稳定剧名，换源不变，一部剧才能合成一张卡。
+  /// 规则与断言见 `lib/utils/play_record_merge.dart`。
   (List<PlayRecord>, Map<String, List<PlayRecord>>) _dedupeByMovie(
-      List<PlayRecord> records) {
-    final grouped = <String, List<PlayRecord>>{};
-    for (final r in records) {
-      final key =
-          (r.searchTitle.isNotEmpty ? r.searchTitle : r.title).trim();
-      if (key.isEmpty) {
-        // 没 title 的当独立条目, 避免把一堆空 key 都合到一起
-        grouped['__no_title_${r.source}_${r.id}'] = [r];
-        continue;
-      }
-      grouped.putIfAbsent(key, () => []).add(r);
-    }
-    final out = <PlayRecord>[];
-    final map = <String, List<PlayRecord>>{};
-    grouped.forEach((key, list) {
-      // 按 saveTime 降序, 最新在前面
-      list.sort((a, b) => b.saveTime.compareTo(a.saveTime));
-      out.add(list.first);
-      map[key] = list;
-    });
-    // 整个列表也按 saveTime 降序, 跟原来 "最近观看排前面" 的行为一致
-    out.sort((a, b) => b.saveTime.compareTo(a.saveTime));
-    return (out, map);
-  }
+          List<PlayRecord> records) =>
+      PlayRecordMerge.mergeByTitle(records);
 
   @override
   Widget build(BuildContext context) {

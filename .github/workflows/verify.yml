@@ -97,6 +97,15 @@ jobs:
       - name: source filter tiers probe
         run: dart run tool/source_filter_probe.dart
 
+      # v2.9.17：手机端播放历史合并的硬断言。
+      #   记录的 `title` 是跨源稳定剧名（豆瓣/TMDB/聚合入口），`searchTitle`
+      #   是当前采集站 vod_name。合并键必须取 title —— 取 searchTitle 会让
+      #   「换过源的同一部剧」在历史里裂成几张卡，这正是用户报的「好几条历史」。
+      #   断言覆盖：3 源合 1 条 / 代表是最近观看源 / 换源不裂卡 / 不同剧不误合 /
+      #   空标题不乱合 / 删除拿整组 / 同时间戳排序稳定。
+      - name: history merge probe (播放历史按剧合并)
+        run: dart run tool/history_merge_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

@@ -18,6 +18,7 @@ import 'package:luna_tv/widgets/custom_refresh_indicator.dart';
 import 'package:luna_tv/models/play_record.dart';
 import 'package:luna_tv/models/video_info.dart';
 import 'package:luna_tv/utils/font_utils.dart';
+import 'package:luna_tv/utils/play_record_merge.dart';
 import 'package:luna_tv/services/page_cache_service.dart';
 import 'package:luna_tv/services/api_service.dart';
 import 'package:luna_tv/services/douban_service.dart';
@@ -916,19 +917,38 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 删除播放记录
   Future<void> _deletePlayRecord(PlayRecord playRecord) async {
     try {
-      // 先从UI中移除记录
-      _removePlayRecordFromUI(playRecord);
+      final cacheService = PageCacheService();
+
+      // ★ v2.9.17：历史按剧合并后，只删代表那一条是不够的 —— 同组其它源
+      //   还在库里，下次刷新卡片会原样「复活」，用户会以为删不掉。
+      //   删除 = 这部剧从历史里消失：先取同组全部，再逐条删。
+      //   取不到全量就退化为只删这一条（不会比旧行为更差）。
+      var group = <PlayRecord>[playRecord];
+      try {
+        final all = await cacheService.getPlayRecords(context);
+        if (all.success && all.data != null) {
+          final same = PlayRecordMerge.sameGroup(all.data!, playRecord);
+          if (same.isNotEmpty) group = same;
+        }
+      } catch (_) {}
+
+      // 先从UI中移除记录（整组一起移除，避免中间一帧卡片跳变）
+      for (final r in group) {
+        _removePlayRecordFromUI(r);
+      }
 
       // 使用统一的删除方法（包含缓存操作和API调用）
-      final cacheService = PageCacheService();
-      final result = await cacheService.deletePlayRecord(
-        playRecord.source,
-        playRecord.id,
-        context,
-      );
-
-      if (!result.success) {
-        throw Exception(result.errorMessage ?? '删除失败');
+      for (final r in group) {
+        final result = await cacheService.deletePlayRecord(
+          r.source,
+          r.id,
+          context,
+        );
+        final isRepresentative =
+            r.source == playRecord.source && r.id == playRecord.id;
+        if (!result.success && isRepresentative) {
+          throw Exception(result.errorMessage ?? '删除失败');
+        }
       }
     } catch (e) {
       // 删除失败时显示错误提示

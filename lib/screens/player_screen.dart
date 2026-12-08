@@ -2818,6 +2818,22 @@ class _PlayerScreenState extends State<PlayerScreen>
     return '$base$query…';
   }
 
+  /// ★ v2.9.17：跨源稳定的剧名（hero）—— 历史记录的 `title` / 合并键。
+  ///
+  /// 与 TV 端（v2.9.10 起）同语义：
+  ///   · 豆瓣 / TMDB / 聚合卡片入口 → 就是它们的标题，**换源不变**
+  ///   · 采集站浏览入口 → 只有采集站标题，退化为它（该入口本就没有跨源信息）
+  ///
+  /// 为什么不能用当前源标题：换一次源就变一次，历史里同一部剧会裂成几张卡，
+  /// 这正是 v2.9.16 之前手机端「一部剧好几条历史」的成因。
+  String get _heroTitle {
+    final t = widget.videoInfo.title.trim();
+    if (t.isNotEmpty) return t;
+    final s = widget.videoInfo.searchTitle.trim();
+    if (s.isNotEmpty) return s;
+    return _selectedSource?.title.trim() ?? '';
+  }
+
   /// 构造并保存当前播放记录
   Future<void> _saveCurrentProgress({bool force = false}) async {
     final source = _selectedSource;
@@ -2854,12 +2870,22 @@ class _PlayerScreenState extends State<PlayerScreen>
       return;
     }
 
+    // ★ v2.9.17：记录字段语义与 TV（v2.9.10 起）对齐 ——
+    //   title       = 跨源稳定的剧名（豆瓣/TMDB/聚合入口），**合并键**，换源不变
+    //   searchTitle = 当前采集站 vod_name，换源就变，专供「历史 → 详情」回查
+    //
+    //   旧实现把 source.title（当前源）写进 title、把入口标题写进 searchTitle：
+    //     · 换源 → title 变 → 历史里同一部剧裂成几张卡（用户看到「好几条历史」）
+    //     · 反过来历史点回来时 searchTitle 是豆瓣标题，回查不到具体采集源
+    //   现在两个字段各归其位，且与 TV 端完全一致（两端合并键都是 title）。
+    final heroTitle = _heroTitle;
+    final sourceTitle =
+        source.title.trim().isNotEmpty ? source.title.trim() : heroTitle;
+
     final record = PlayRecord(
       id: source.id,
       source: source.source,
-      title: source.title.isNotEmpty
-          ? source.title
-          : widget.videoInfo.title,
+      title: heroTitle.isNotEmpty ? heroTitle : sourceTitle,
       sourceName: source.sourceName,
       year: widget.videoInfo.year,
       cover: source.poster.isNotEmpty
@@ -2870,9 +2896,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       playTime: playTime,
       totalTime: totalTime,
       saveTime: DateTime.now().millisecondsSinceEpoch,
-      searchTitle: widget.videoInfo.searchTitle.isNotEmpty
-          ? widget.videoInfo.searchTitle
-          : widget.videoInfo.title,
+      searchTitle: sourceTitle,
     );
 
     _lastSavedKey = key;

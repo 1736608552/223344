@@ -533,8 +533,11 @@ object ShortDramaService {
                 java.net.URLEncoder.encode(cleanQ, "UTF-8")
             val conn = (URL(searchUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 8000
+                // ★ v2.9.17：收到 4s / 4.5s，与 SearchService 里「短剧独立预算」
+                //   （SHORT_DRAMA_WAIT_MS=4500）对齐。旧值 6s/8s 比等待窗口还长，
+                //   意味着超时窗口到了它还在读 —— 用户白等、结果必然丢。
+                connectTimeout = 4000
+                readTimeout = 4500
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                 setRequestProperty("Accept", "application/json, text/plain, */*")
                 setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
