@@ -68,6 +68,18 @@ object FastStreamProxy {
     /** 单片入池上限：受限机型 6MB，正常 12MB（1080p 的 10s 切片通常 1~3MB）。 */
     @Volatile private var mMaxSegmentBytes = 12 * 1024 * 1024
 
+    /**
+     * ★ v2.9.13 预取前视片数按档位收敛。
+     *
+     * 预取与播放器共用同一个切片池，而池是 LRU：受限机型池 8MB、单片上限 6MB，
+     * 若仍按 6 片预取（1080p 每片 1.5~3MB，合计 9~18MB），预取会把播放器"下一片"
+     * 顶出去 —— 于是播放器请求又变成 miss，再走源站拉一遍。净效果不是更快，
+     * 而是同一片被下两次：浪费流量、抬高源站限速概率，池子却一直是满的。
+     * 所以受限机型只预取 2 片（约 3~6MB，正好装满），起播首片也只预取 1 片。
+     */
+    @Volatile private var mPreloadAhead = 6
+    @Volatile private var mPreloadFirst = 4
+
     // 咕噜咕噜四大黑科技：6 路多并发 TCP 爆破线程池
     private val mPreloadExecutor: ExecutorService = Executors.newFixedThreadPool(6) { r ->
         Thread({
@@ -132,9 +144,13 @@ object FastStreamProxy {
                 mCachePool = SegmentCachePool(target)
             }
             mMaxSegmentBytes = if (constrained) 6 * 1024 * 1024 else 12 * 1024 * 1024
+            // 池变小后预取必须同步收窄，否则预取自己把池刷穿（详见字段注释）
+            mPreloadAhead = if (constrained) 2 else 6
+            mPreloadFirst = if (constrained) 1 else 4
             Log.i(
                 TAG,
                 "cache pool=${target / 1048576}MB, maxSegment=${mMaxSegmentBytes / 1048576}MB, " +
+                    "preload=${mPreloadFirst}+${mPreloadAhead}, " +
                     "constrained=$constrained, abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")}"
             )
         }
@@ -313,8 +329,8 @@ object FastStreamProxy {
 
             if (segmentUrls.isNotEmpty()) {
                 mPlaylistSegments[targetUrl] = segmentUrls
-                // 收到 m3u8 后立即启动前 4 片的主动预拉取，实现秒开起播！
-                triggerPreload(targetUrl, 0, 4)
+                // 收到 m3u8 后立即启动首片主动预拉取，实现秒开起播（受限机型只拉 1 片）
+                triggerPreload(targetUrl, 0, mPreloadFirst)
             }
 
             val outBytes = rewritten.toString().toByteArray(StandardCharsets.UTF_8)
@@ -434,11 +450,11 @@ object FastStreamProxy {
                 }
             }
 
-            // 咕噜咕噜黑科技：触发后续切片并发预拉取（预抓接下来的 6 个切片）
+            // 咕噜咕噜黑科技：触发后续切片并发预拉取（受限机型只前视 2 片）
             if (idxStr != null && group != null) {
                 val currentIdx = idxStr.toIntOrNull() ?: 0
                 val groupUrl = URLDecoder.decode(group, "UTF-8")
-                triggerPreload(groupUrl, currentIdx + 1, 6)
+                triggerPreload(groupUrl, currentIdx + 1, mPreloadAhead)
             }
         } catch (_: Exception) {
             try {
@@ -514,6 +530,13 @@ object FastStreamProxy {
                     val buffer = ByteArray(32768) // 32KB 极速吞吐缓冲区
                     var bytesRead: Int
                     var totalRead = 0L
+                    // ★ v2.9.13: 超过单片入池上限时 bos 里只剩前半段 —— 绝不能入池。
+                    //   原来只判断「下载是否完成」(totalRead >= contentLength)，于是一个
+                    //   7MB 的切片会以 6MB 的截断体进池（受限机型），之后任何一次命中
+                    //   （回拖重看 / 播放器重试 / 预取去重）都会拿到短一截的片段，
+                    //   且 Content-Length 跟着变小，demuxer 在半帧处 EOF → 解码错误 →
+                    //   重试 → 又命中同一份截断数据 → 永久卡在这一片，只能杀进程重来。
+                    var cacheTruncated = false
 
                     inStream.use { input ->
                         while (input.read(buffer).also { bytesRead = it } != -1) {
@@ -521,14 +544,20 @@ object FastStreamProxy {
                             os.flush() // 立即推送给播放器内核
                             if (totalRead + bytesRead <= mMaxSegmentBytes) { // 单片入池上限（受限机型 6MB）
                                 bos.write(buffer, 0, bytesRead)
+                            } else {
+                                cacheTruncated = true
+                                // 已经超限，攒着的这 6MB 也不会入池，尽早还给 GC
+                                if (bos.size() > 0) bos.reset()
                             }
                             totalRead += bytesRead
                         }
                     }
 
-                    // 3. 完整下载后推入 32MB 内存切片池
-                    val fullBytes = bos.toByteArray()
-                    if (fullBytes.isNotEmpty() && (contentLength <= 0 || totalRead >= contentLength)) {
+                    // 3. 完整下载后推入内存切片池（截断的一律不入池，宁可走源站）
+                    val fullBytes = if (cacheTruncated) null else bos.toByteArray()
+                    if (fullBytes != null && fullBytes.isNotEmpty() &&
+                        (contentLength <= 0 || totalRead >= contentLength)
+                    ) {
                         mCachePool.put(segmentUrl, fullBytes)
                     }
                     return true
