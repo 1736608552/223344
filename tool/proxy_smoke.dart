@@ -275,17 +275,17 @@ Future<void> main() async {
   //   8 次 404；旧实现把这 8 次算成代理故障 → 熔断 → 整场会话的加速被关掉
   //   （之后连正常源也 proxied=false），用户看到的就是「正常播放不卡、
   //   一快进就卡、还没速度」。这条断言把口径钉死。
-  final br = FastProxyServer(
+  final brk = FastProxyServer(
     preloadWindow: 0,
     preloadAhead: 0,
     prefetchConcurrency: 1,
   );
-  await br.start();
+  await brk.start();
 
   final deadStatuses = <int>[];
   var degradedMidway = false;
   for (var i = 0; i < 10; i++) {
-    final u = br.playlistUrlFor('$upBase/dead/index.m3u8');
+    final u = brk.playlistUrlFor('$upBase/dead/index.m3u8');
     if (u == null) {
       degradedMidway = true;
       break;
@@ -301,7 +301,7 @@ Future<void> main() async {
   );
   _check('上游 404 不触发熔断', !degradedMidway);
 
-  var bstats = await _stats(hc, br.port);
+  var bstats = await _stats(hc, brk.port);
   _check(
     'upstreamErrors >= 10',
     (bstats['upstreamErrors'] as num) >= 10,
@@ -313,7 +313,7 @@ Future<void> main() async {
     '${bstats['failStreak']}',
   );
 
-  final goodAgain = br.playlistUrlFor('$upBase/index.m3u8');
+  final goodAgain = brk.playlistUrlFor('$upBase/index.m3u8');
   _check('坏源之后好源仍然走代理', goodAgain != null);
 
   // ---- 8. ★ v2.9.14 跳片（seek）识别：预取世代必须 +1
@@ -332,7 +332,7 @@ Future<void> main() async {
     final r = await hc.getUrl(Uri.parse(segs2[i])).then((x) => x.close());
     await r.drain<void>();
   }
-  bstats = await _stats(hc, br.port);
+  bstats = await _stats(hc, brk.port);
   _check(
     '跳片后预取世代 +1',
     (bstats['prefetchEpoch'] as num) >= 1,
@@ -343,7 +343,7 @@ Future<void> main() async {
     (bstats['failStreak'] as num) == 0,
     '${bstats['failStreak']}',
   );
-  br.stop();
+  brk.stop();
 
   busy.stop();
   await upstream.close(force: true);
