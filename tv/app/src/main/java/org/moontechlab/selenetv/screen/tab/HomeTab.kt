@@ -42,6 +42,7 @@ import org.moontechlab.selenetv.ui.CardMenuItem
 import org.moontechlab.selenetv.ui.ConfirmDialog
 import org.moontechlab.selenetv.ui.RecommendSection
 import org.moontechlab.selenetv.ui.VideoCardSource
+import org.moontechlab.selenetv.util.PlayRecordMerge
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -123,12 +124,37 @@ fun HomeTab(
     }
 
     // 删除播放记录：乐观移除 + 失败回滚
+    //
+    // ★ v2.9.16：卡片是「按影片合并」后的代表卡（同一部剧可能有 3 条记录分散在
+    //   不同采集站）。只删代表那一条，其余同组记录还在库里，下次刷新卡片会
+    //   原样回来 —— 用户会以为删除没生效。所以按组删干净，与「一张卡片 = 一部剧」
+    //   的视觉语义保持一致。
     fun deletePlayRecordAction(video: VideoInfo) {
         val prev = playRecords
+        val victims = PlayRecordMerge.sameGroup(
+            playRecordsMap.values,
+            video.title,
+            video.searchTitle,
+            video.source,
+            video.id,
+        ).ifEmpty {
+            // 极端情况：Map 里查不到（列表与 Map 短暂不同步）→ 至少删这一条
+            listOfNotNull(
+                playRecordsMap["${video.source}+${video.id}"],
+            )
+        }
         playRecords = playRecords.filterNot { it.source == video.source && it.id == video.id }
         coroutineScope.launch {
             try {
-                withContext(Dispatchers.IO) { Repositories.userData().deletePlayRecord(video.source, video.id) }
+                withContext(Dispatchers.IO) {
+                    if (victims.isEmpty()) {
+                        Repositories.userData().deletePlayRecord(video.source, video.id)
+                    } else {
+                        victims.forEach {
+                            Repositories.userData().deletePlayRecord(it.source, it.id)
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 playRecords = prev
                 android.util.Log.e("HomeTab", "删除播放记录失败: ${e.message}")
@@ -212,8 +238,12 @@ fun HomeTab(
                     Repositories.userData().getPlayRecords()
                 }
                 playRecordsMap = records
-                val newRecords = records.values
-                    .sortedByDescending { it.saveTime }
+                // ★ v2.9.16：按影片合并 —— 存储键是 source+id，同一部剧在 N 个采集站
+                //   播过就是 N 条记录；手机端渲染层早就按影片合并成一条
+                //   （history_grid.dart 的 _dedupeByMovie），TV 端缺这一步，于是
+                //   「继续观看」里同一部剧重复出现好几张卡片。
+                //   只合并展示，不动存储：详情页迁移、续播、多源切换仍用原始键。
+                val newRecords = PlayRecordMerge.mergeByTitle(records.values)
                     .map { it.toVideoInfo() }
                 // 数据未变则不重新赋值，避免触发 LazyRow 的 focusRestorer 把焦点重置到第一个
                 // （从详情返回时若 homeRefreshKey 刷新恰好在焦点恢复后完成，会抢走焦点）
