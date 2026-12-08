@@ -83,6 +83,12 @@ class FastProxyStats {
   int upstreamErrors = 0; // 上游 4xx/5xx、短包：源站的问题
   int clientAborts = 0; // 播放器主动断开（seek / 切源）：预期行为
 
+  /// ★ v2.9.15：fail-open 次数 —— 代理「处理不了 / 不该处理」时 302 把
+  /// 播放器交还上游的次数。这个数字应该等于「本该出现在日志里的 5xx」，
+  /// 一个应该是 0 的开销计数器：出现了说明代理内部真的出了问题，
+  /// 但用户那次播放没受影响（播放器直连拿到了数据）。
+  int failOpens = 0;
+
   Map<String, dynamic> toJson() => <String, dynamic>{
     'playlist': playlistRequests,
     'segment': segmentRequests,
@@ -100,6 +106,7 @@ class FastProxyStats {
     'errors': errors,
     'upstreamErrors': upstreamErrors,
     'clientAborts': clientAborts,
+    'failOpen': failOpens,
     'cacheMB': cacheBytes / 1048576,
     'cacheEntries': cacheEntries,
   };
@@ -231,9 +238,15 @@ class FastProxyServer {
   //     2. 拖动进度条时播放器会主动掐断在飞的分片请求（Connection closed），
   //        旧实现也当成失败计分 —— 连续拖几下就能自己把代理拖进熔断。
   //
-  //   现在只有**代理自身故障**才计分（内部异常 500、清单读取超时、
-  //   清单不是 m3u8）。上游 4xx/5xx、短包记上游错误；播放器断开记
-  //   clientAborts。两者都不参与熔断。
+  //   现在只有**代理自身故障**才计分。v2.9.15 又把口径收窄了一步：
+  //   「清单读取超时」「上游 socket 超时」也归上游（源站慢），只记
+  //   upstreamErrors + fail-open 302 —— 因为「代理 12s 读不完」丢给播放器
+  //   直连往往还能播，回 5xx 只会让它把好源判死。
+  //   真正进熔断的只剩一类：代理自己的代码抛了非 I/O 异常。
+  //
+  //   ★ v2.9.15：所有失败路径都不再回 5xx，改为 302 交还上游（fail-open）。
+  //   熔断因此从「第一反应」降级为「最后一道保险」：连续 8 次自身 bug
+  //   才整场直连，而单次故障只影响那一个请求。
   //
   //   另外熔断不再是「进程级永久」：冷却到期自动半开试探，成功即恢复；
   //   反复失败则冷却翻倍（60s → 120s → 240s → 300s 封顶）。
@@ -282,6 +295,45 @@ class FastProxyServer {
   /// 播放器主动断开（seek / 切源 / 退出）：预期行为，绝不能计入熔断。
   void _markClientAbort() {
     stats.clientAborts++;
+  }
+
+  /// ★ v2.9.15：fail-open —— 代理不能或不该服务这个请求时，**302 把播放器
+  /// 交还给上游原始地址**，而不是回 500 / 502 / 504。
+  ///
+  /// 为什么不回 5xx（这是 v2.9.0~v2.9.14 一直没想清楚的一点）：
+  ///   播放器（ExoPlayer 的 LoadErrorHandlingPolicy / mpv）拿到 4xx-5xx 的
+  ///   默认反应是「**这个源坏了**」—— 把整个 `MediaItem` 拉黑、换源、报错。
+  ///   于是一次代理内部异常，会被放大成「这条本来好好的源失效了」：
+  ///   用户看到换源、黑屏、或者干脆播放失败，而我们只是某个分片没接住。
+  ///
+  ///   302 是**逐请求**粒度的：这一片你去源站直连，下一片照样回来找代理，
+  ///   代理恢复后自动重新接管。故障被限制在一次请求内，不外溢到整条源。
+  ///
+  ///   这条路径与 `ShortFormPolicy.judge` 的短剧豁免（302 直连字节 CDN）
+  ///   完全同构 —— 那条已经在生产跑了几十个版本，播放器确实会跟随 302
+  ///   并从 `Location` 取流，不是新机制。
+  ///
+  /// 返回 true  = 已回 302（播放器会直连）
+  /// 返回 false = 响应头已经发出（边推边攒已开始），只能收尾，改不了状态码
+  Future<bool> _failOpen(HttpRequest req, Uri? target) async {
+    if (target == null) return false;
+    try {
+      final res = req.response;
+      res.statusCode = HttpStatus.found;
+      res.headers.set(HttpHeaders.locationHeader, target.toString());
+      res.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+      res.headers.set(HttpHeaders.connectionHeader, 'close');
+      stats.failOpens++;
+      await res.close();
+      return true;
+    } catch (_) {
+      // 已经吐过字节了 —— statusCode 赋值会抛 StateError。收尾即可，
+      // 播放器这边表现为一个截断的 200，它会重试；比卡死强。
+      try {
+        await req.response.close();
+      } catch (_) {}
+      return false;
+    }
   }
 
   final FastProxyStats stats = FastProxyStats();
@@ -531,6 +583,10 @@ class FastProxyServer {
   // ------------------------------------------------------------------ 请求分发
 
   Future<void> _onRequest(HttpRequest req) async {
+    // ★ v2.9.15：fail-open 需要「上游原始地址」，所以 target 提到 try 之外。
+    //   任何一处抛异常都能据此 302 把播放器交还直连，而不是回 5xx 让
+    //   播放器把这条本来正常的源判死并换源。
+    Uri? target;
     try {
       // ★ v2.9.8：入口路径带 `.m3u8` 后缀（见 playlistUrlFor），服务端按「第一段 +
       //   去扩展名」折叠成路由名，`/m.m3u8` 与 `/m` 等价。这样既满足 ExoPlayer
@@ -549,6 +605,7 @@ class FastProxyServer {
             'degraded=$_degraded failStreak=$_consecutiveFailures '
             'cooldown=${_cooldownSec}s '
             'upstreamErrors=${stats.upstreamErrors} clientAborts=${stats.clientAborts} '
+            'failOpen=${stats.failOpens} '
             'groups=${_groups.length} cacheEntries=${_cache.length}\n'
             'lastBadPlaylist=${_lastBadPlaylist ?? '-'}\n'
             '${'-' * 60}\n'
@@ -591,44 +648,79 @@ class FastProxyServer {
         await req.response.close();
         return;
       }
-      final target = Uri.tryParse(_unb64(raw));
+      target = Uri.tryParse(_unb64(raw));
       if (target == null || !target.hasScheme) {
         req.response.statusCode = HttpStatus.badRequest;
         await req.response.close();
         return;
       }
+      final tgt = target;
 
       switch (path) {
         case '/m':
           await _servePlaylist(
             req,
-            target,
+            tgt,
             passthrough: req.uri.queryParameters['x'] == '1',
           );
           break;
         case '/s':
           await _serveSegment(
             req,
-            target,
+            tgt,
             group: req.uri.queryParameters['g'],
             idx: int.tryParse(req.uri.queryParameters['i'] ?? '') ?? -1,
           );
           break;
         case '/k':
-          await _serveKey(req, target);
+          await _serveKey(req, tgt);
           break;
         default:
           req.response.statusCode = HttpStatus.notFound;
           await req.response.close();
       }
+    } on TimeoutException catch (e) {
+      // ★ v2.9.15：上游超时是**上游**慢（源站限速 / 半死连接），不是代理坏。
+      //   旧实现落进下面的 catch → 计一次熔断，慢源重试 8 次就能把加速关掉。
+      //   归 upstreamErrors，然后 302：播放器用自己的超时直连，通常比我们
+      //   12s 的预算更耐心，这一片还能救回来。
+      stats.errors++;
+      _markUpstreamError();
+      final ok = await _failOpen(req, target);
+      _log(
+        '上游超时，${ok ? '302 交还上游直连' : '响应已开始，仅收尾'}',
+        level: 'warn',
+        detail: '$target | $e',
+      );
+    } on SocketException catch (e) {
+      stats.errors++;
+      _markUpstreamError();
+      final ok = await _failOpen(req, target);
+      _log(
+        '上游连接失败，${ok ? '302 交还上游直连' : '响应已开始，仅收尾'}',
+        level: 'warn',
+        detail: '$target | $e',
+      );
+    } on _UpstreamException catch (e) {
+      // 重定向环 / 上游给了不可解析的响应：源站的问题，同样 fail-open
+      stats.errors++;
+      _markUpstreamError();
+      final ok = await _failOpen(req, target);
+      _log(
+        '上游异常(${e.message})，${ok ? '302 交还上游直连' : '响应已开始，仅收尾'}',
+        level: 'warn',
+        detail: '$target',
+      );
     } catch (e) {
+      // 到这里的才是**代理自己**的 bug —— 唯一推进熔断的入口。
       stats.errors++;
       _markFail(reason: '内部异常');
-      try {
-        req.response.statusCode = HttpStatus.internalServerError;
-        await req.response.close();
-      } catch (_) {}
-      _log('请求处理异常', level: 'error', detail: '$e');
+      final ok = await _failOpen(req, target);
+      _log(
+        '请求处理异常${ok ? '，已 302 交还上游直连' : ''}',
+        level: 'error',
+        detail: '$e',
+      );
     }
   }
 
@@ -744,10 +836,18 @@ class FastProxyServer {
     final bytes = buf.takeBytes();
     if (tooLarge) {
       stats.errors++;
-      _markFail(reason: 'playlist 超时/超限');
-      _log('playlist 读取超时/超限，拒绝重写', level: 'error', detail: '$target');
-      req.response.statusCode = HttpStatus.badGateway;
-      await req.response.close();
+      // ★ v2.9.15：清单读到一半卡住 = **上游慢**，不是代理坏。
+      //   v2.9.14 把它算代理故障（8 次慢清单就能熔断整场会话），这里改正。
+      //   回 502 也是错的：播放器会判「源失效」并换源。改成 302 —— 播放器
+      //   用自己的超时直连读清单，读得到就照常播（只是没加速），
+      //   比把它判死强。
+      _markUpstreamError();
+      _log(
+        'playlist 读取超时/超限，302 交还上游直连',
+        level: 'error',
+        detail: '$target',
+      );
+      await _failOpen(req, target);
       return;
     }
     stats.bytesUpstream += bytes.length;
@@ -1231,6 +1331,9 @@ class FastProxyServer {
       final flusher = _Flusher(res);
       var sent = 0;
       var broken = false;
+      // ★ v2.9.15：broken 有两种成因，必须分开记 —— 上游卡死/断流是源站的
+      //   问题（upstreamErrors），播放器 seek 掐断才是 clientAborts。
+      var upstreamBroke = false;
 
       try {
         await for (final chunk in up.timeout(upstreamTimeout)) {
@@ -1243,6 +1346,17 @@ class FastProxyServer {
             break;
           }
         }
+      } on TimeoutException {
+        // ★ v2.9.15：上游读到一半卡住 = 上游问题，不是用户拖动
+        stats.errors++;
+        _markUpstreamError();
+        upstreamBroke = true;
+        broken = true;
+      } on SocketException {
+        stats.errors++;
+        _markUpstreamError();
+        upstreamBroke = true;
+        broken = true;
       } catch (e) {
         stats.errors++;
         broken = true;
@@ -1259,7 +1373,7 @@ class FastProxyServer {
         // ★ v2.9.14：这是源站的问题，记上游错误，不推进熔断。
         stats.errors++;
         _markUpstreamError();
-      } else {
+      } else if (!upstreamBroke) {
         // ★ v2.9.14：broken 是「播放器端断开」—— seek / 切源 / 退出时必然发生，
         //   旧实现把它计成代理失败，拖几次进度条就能把代理自己拖进熔断。
         _markClientAbort();
@@ -1509,8 +1623,13 @@ class FastProxyServer {
         stats.bytesServed += chunk.length;
         if (!await flusher.push(chunk)) break; // 客户端已断开，别再拉了
       }
+    } on TimeoutException {
+      // ★ v2.9.15：透传分支的中断按来源分账（诊断用，都不进熔断）
+      stats.errors++;
+      _markUpstreamError();
     } catch (e) {
       stats.errors++;
+      _markClientAbort();
     }
     try {
       await res.close();
@@ -1569,7 +1688,7 @@ class FastProxyServer {
       }
       return _Fetched(resp, cur);
     }
-    throw StateError('redirect loop: $target');
+    throw _UpstreamException('redirect loop: $target');
   }
 
   Future<Uint8List> _readAllBytes(
@@ -1808,6 +1927,19 @@ class _SegCache {
     _map.clear();
     _bytes = 0;
   }
+}
+
+/// ★ v2.9.15：**上游**的异常，区别于代理自身的 bug。
+///
+/// `_onRequest` 用它把「源站问题」和「我的代码问题」分流：
+///   · 本类型 / TimeoutException / SocketException → 记 upstreamErrors + fail-open
+///   · 其余一切                                        → 记熔断 + fail-open
+/// 分流的意义：只有后者才该把整场会话的加速关掉。
+class _UpstreamException implements Exception {
+  const _UpstreamException(this.message);
+  final String message;
+  @override
+  String toString() => '_UpstreamException($message)';
 }
 
 /// 简单的公平信号量。Dart 没有内建，而 HttpClient.maxConnectionsPerHost

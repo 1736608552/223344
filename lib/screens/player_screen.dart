@@ -7045,6 +7045,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                   'outMB=${(ps.bytesServed / 1048576).toStringAsFixed(1)} '
                   'errors=${ps.errors} '
                   'upErr=${ps.upstreamErrors} abort=${ps.clientAborts} '
+                  'failOpen=${ps.failOpens} '
                   'degraded=${proxy.degraded}');
               final pLog = proxy.recentLogText(limit: 40);
               combinedReport.writeln(pLog.isEmpty ? '(暂无事件)' : pLog);

@@ -60,6 +60,23 @@ Future<void> main() async {
     final p = req.uri.path;
     final res = req.response;
 
+    // ★ v2.9.15 fail-open 用的两个假上游：
+    //   /hang.m3u8 —— 永不响应（模拟源站半死连接 / 限速到读不完清单）
+    //   /loop.m3u8 —— 302 指向自己（模拟源站重定向环）
+    if (p == '/hang.m3u8') {
+      await Future<void>.delayed(const Duration(seconds: 6));
+      try {
+        await res.close();
+      } catch (_) {}
+      return;
+    }
+    if (p == '/loop.m3u8') {
+      res.statusCode = 302;
+      res.headers.set(HttpHeaders.locationHeader, '/loop.m3u8');
+      await res.close();
+      return;
+    }
+
     if (p == '/index.m3u8') {
       final b = StringBuffer()
         ..writeln('#EXTM3U')
@@ -344,6 +361,95 @@ Future<void> main() async {
     '${bstats['failStreak']}',
   );
   brk.stop();
+
+  // ---- 9. ★ v2.9.15 fail-open：代理处理不了时 302 交还上游，绝不回 5xx
+  //
+  //   为什么这条比「熔断口径」更重要：
+  //     播放器拿到 4xx/5xx 的默认反应是「这个源坏了」—— 拉黑 + 换源。
+  //     代理自己的一次内部异常 / 一次上游超时，不该让整条源被判死。
+  //     302 是逐请求粒度：这一片直连，下一片照样回来找代理。
+  //
+  //   两条最典型的、以前会回 5xx 的路径：
+  //     a) 清单读到一半上游卡住（upstreamTimeout 到点）→ 旧 502
+  //     b) 源站重定向环（_fetch 6 跳后抛）→ 旧 500
+  //   现在都必须是 302 + Location 指回**上游原始地址**（不是本地代理地址）。
+  final fo = FastProxyServer(
+    preloadWindow: 0,
+    preloadAhead: 0,
+    prefetchConcurrency: 1,
+    upstreamTimeout: const Duration(milliseconds: 400),
+  );
+  await fo.start();
+
+  // followRedirects=false，才能看到 302 本身而不是被 Dart 自动跟走
+  final nf = HttpClient();
+  Future<HttpClientResponse> rawGet(String u) async {
+    final rq = await nf.getUrl(Uri.parse(u));
+    rq.followRedirects = false;
+    return rq.close();
+  }
+
+  final hangProxy = fo.playlistUrlFor('$upBase/hang.m3u8');
+  _check('挂起源仍然交给代理（未被预判豁免）', hangProxy != null);
+  final hangRes = await rawGet(hangProxy!).timeout(const Duration(seconds: 5));
+  final hangLoc = hangRes.headers.value(HttpHeaders.locationHeader);
+  var hangBodyLen = 0;
+  await for (final c in hangRes) {
+    hangBodyLen += c.length;
+  }
+  _check(
+    '上游超时 → 302（不是 502/504）',
+    hangRes.statusCode == 302,
+    '${hangRes.statusCode}',
+  );
+  _check(
+    'Location 指回上游原始地址',
+    hangLoc == '$upBase/hang.m3u8',
+    '$hangLoc',
+  );
+  _check('fail-open 响应体为空（不吐半份清单）', hangBodyLen == 0, '$hangBodyLen');
+
+  final loopProxy = fo.playlistUrlFor('$upBase/loop.m3u8');
+  final loopRes = await rawGet(loopProxy!).timeout(const Duration(seconds: 5));
+  final loopLoc = loopRes.headers.value(HttpHeaders.locationHeader);
+  await loopRes.drain<void>();
+  _check(
+    '重定向环 → 302（不是 500）',
+    loopRes.statusCode == 302,
+    '${loopRes.statusCode}',
+  );
+  _check('重定向环 Location 原文透传', loopLoc == '$upBase/loop.m3u8', '$loopLoc');
+
+  final fstats = await _stats(hc, fo.port);
+  _check(
+    'fail-open 次数 == 2',
+    (fstats['failOpen'] as num) == 2,
+    '${fstats['failOpen']}',
+  );
+  _check(
+    '两类 fail-open 都不推进熔断',
+    (fstats['failStreak'] as num) == 0,
+    '${fstats['failStreak']}',
+  );
+  _check('代理仍未降级', fstats['degraded'] == false, '${fstats['degraded']}');
+  _check(
+    '超时与重定向环记在上游账上',
+    (fstats['upstreamErrors'] as num) >= 2,
+    '${fstats['upstreamErrors']}',
+  );
+  // fail-open 之后代理必须还能正常工作 —— 否则「逐请求兜底」就成了「整场失效」
+  final stillGood = fo.playlistUrlFor('$upBase/index.m3u8');
+  _check('fail-open 不影响后续代理', stillGood != null);
+  final stillRes = await hc
+      .getUrl(Uri.parse(stillGood!))
+      .then((r) => r.close());
+  final stillBody = await utf8.decodeStream(stillRes);
+  _check(
+    'fail-open 后清单仍被正常重写',
+    stillRes.statusCode == 200 && stillBody.contains('/s?'),
+    '${stillRes.statusCode}',
+  );
+  fo.stop();
 
   busy.stop();
   await upstream.close(force: true);
