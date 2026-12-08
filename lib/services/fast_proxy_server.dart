@@ -74,6 +74,15 @@ class FastProxyStats {
   int cacheBytes = 0;
   int cacheEntries = 0;
 
+  /// ★ v2.9.14：错误必须按「谁的问题」分开计数。
+  ///
+  /// v2.9.13 及以前只有一个 `errors`，而熔断阈值就是拿它算的 ——
+  /// 于是「源站 404」「玩家拖动进度条把在飞的分片请求掐断」这类
+  /// **与代理无关**的事件也被当成代理故障，攒够 8 次就把代理整体关掉。
+  /// 用户看到的就是「正常播放不卡、一快进就卡、还没速度」。
+  int upstreamErrors = 0; // 上游 4xx/5xx、短包：源站的问题
+  int clientAborts = 0; // 播放器主动断开（seek / 切源）：预期行为
+
   Map<String, dynamic> toJson() => <String, dynamic>{
     'playlist': playlistRequests,
     'segment': segmentRequests,
@@ -89,6 +98,8 @@ class FastProxyStats {
     'prefetchMB': prefetchBytes / 1048576,
     'exempt': exemptHits,
     'errors': errors,
+    'upstreamErrors': upstreamErrors,
+    'clientAborts': clientAborts,
     'cacheMB': cacheBytes / 1048576,
     'cacheEntries': cacheEntries,
   };
@@ -191,31 +202,86 @@ class FastProxyServer {
   final Set<String> _prefetchInflight = <String>{};
   int _prefetchQueued = 0;
 
+  /// ★ v2.9.14：预取「世代」。每次检测到跳片（拖动进度条 / 切集）就 +1，
+  /// 排队中还没开跑的旧任务在拿到信号量后直接作废 —— 否则 seek 之后
+  /// 后台还在拼命下载**旧位置**的 6 片（每片 1~3MB），把上行带宽吃干净，
+  /// 播放器要的目标片反而排不到带宽。这就是「快进就卡、还没速度」。
+  int _prefetchEpoch = 0;
+
+  /// 每组的「上一片序号」，用来识别跳片。
+  final Map<String, int> _lastServedIdx = <String, int>{};
+
+  /// seek 之后的降档窗口：接下来 N 片只预取 2 片，把带宽让给播放请求。
+  int _warmupLeft = 0;
+
   // ---------------------------------------------------------------- 熔断
   //
   // v2.9.0 的教训：代理层一旦在当前机型/当前源上水土不服，用户拿到的
   // 结果比 v2.8.26 的纯直连还差（「直接播放没速度」）。加速层永远只能是
   // 增益项，不能成为新的故障点。所以连续失败达到阈值就整体降级：
   // playlistUrlFor 返回 null → 后续全部直连，行为等同未接入代理。
+  //
+  // ★ v2.9.14：熔断口径重写。
+  //
+  //   线上日记（12:29）暴露了两个致命误判：
+  //     1. 播放器重试一条**已失效的源地址**，源站连回 8 次 404 ——
+  //        这 8 次全被算成代理失败 → 熔断 → 整场会话的加速被关掉，
+  //        之后连正常的源也一律直连（日记里 proxied=false），
+  //        顺序播放靠 ExoPlayer 缓冲掩盖得住，一 seek 立刻暴露：没速度、卡。
+  //     2. 拖动进度条时播放器会主动掐断在飞的分片请求（Connection closed），
+  //        旧实现也当成失败计分 —— 连续拖几下就能自己把代理拖进熔断。
+  //
+  //   现在只有**代理自身故障**才计分（内部异常 500、清单读取超时、
+  //   清单不是 m3u8）。上游 4xx/5xx、短包记上游错误；播放器断开记
+  //   clientAborts。两者都不参与熔断。
+  //
+  //   另外熔断不再是「进程级永久」：冷却到期自动半开试探，成功即恢复；
+  //   反复失败则冷却翻倍（60s → 120s → 240s → 300s 封顶）。
   static const int _failThreshold = 8;
+  static const int _cooldownBaseSec = 60;
+  static const int _cooldownMaxSec = 300;
   int _consecutiveFailures = 0;
   bool _degraded = false;
+  DateTime? _degradedAt;
+  int _cooldownSec = _cooldownBaseSec;
 
   bool get degraded => _degraded;
 
   void _markOk() {
     _consecutiveFailures = 0;
+    if (_degraded) {
+      _degraded = false;
+      _degradedAt = null;
+      _cooldownSec = _cooldownBaseSec;
+      _log('熔断恢复：代理已重新接管', level: 'info');
+    }
   }
 
-  void _markFail() {
+  /// 代理自身故障 —— 唯一会推进熔断计数的入口。
+  void _markFail({String reason = ''}) {
     _consecutiveFailures++;
     if (_degraded || _consecutiveFailures < _failThreshold) return;
     _degraded = true;
+    _degradedAt = DateTime.now();
     _cache.clear();
     _groups.clear();
     _prefetchInflight.clear();
     _prefetchQueued = 0;
-    _log('熔断：$_consecutiveFailures 次连续失败，已降级为直连', level: 'error');
+    _log(
+      '熔断：$_consecutiveFailures 次连续代理故障'
+      '${reason.isEmpty ? '' : '($reason)'}，已降级为直连 $_cooldownSec 秒后自动试探',
+      level: 'error',
+    );
+  }
+
+  /// 上游 4xx/5xx / 短包：源站的问题，代理只是搬运工，不背这个锅。
+  void _markUpstreamError() {
+    stats.upstreamErrors++;
+  }
+
+  /// 播放器主动断开（seek / 切源 / 退出）：预期行为，绝不能计入熔断。
+  void _markClientAbort() {
+    stats.clientAborts++;
   }
 
   final FastProxyStats stats = FastProxyStats();
@@ -364,8 +430,20 @@ class FastProxyServer {
     String? sourceId,
   }) {
     if (!_running) return null;
-    // 已熔断：全部交还直连，不再制造新的故障面
-    if (_degraded) return null;
+    // 已熔断：冷却期内全部交还直连；冷却到期后半开试探一次
+    if (_degraded) {
+      final since = _degradedAt;
+      final cooled = since == null ||
+          DateTime.now().difference(since).inSeconds >= _cooldownSec;
+      if (!cooled) return null;
+      _degraded = false;
+      _consecutiveFailures = 0;
+      _cooldownSec = (_cooldownSec * 2).clamp(_cooldownBaseSec, _cooldownMaxSec);
+      _log(
+        '熔断冷却到期，半开试探（再次失败则冷却 ${_cooldownSec}s）',
+        level: 'info',
+      );
+    }
 
     final v = ShortFormPolicy.judge(
       url: original,
@@ -469,6 +547,8 @@ class FastProxyServer {
         final body =
             'FastProxy 127.0.0.1:$port\n'
             'degraded=$_degraded failStreak=$_consecutiveFailures '
+            'cooldown=${_cooldownSec}s '
+            'upstreamErrors=${stats.upstreamErrors} clientAborts=${stats.clientAborts} '
             'groups=${_groups.length} cacheEntries=${_cache.length}\n'
             'lastBadPlaylist=${_lastBadPlaylist ?? '-'}\n'
             '${'-' * 60}\n'
@@ -484,9 +564,14 @@ class FastProxyServer {
           // v2.9.1 诊断位：
           //   degraded=true  → 代理已熔断，当前走直连（不是代理在跑）
           //   prefetchQueued → 预取队列深度，长期贴着上限说明窗口推得太猛
+          // v2.9.14：cooldownSec / prefetchEpoch / warmupLeft 用来区分
+          //   「熔断中」和「seek 后降档期」，否则两者都表现为速度低。
           'degraded': _degraded,
+          'cooldownSec': _cooldownSec,
           'prefetchQueued': _prefetchQueued,
           'prefetchInflight': _prefetchInflight.length,
+          'prefetchEpoch': _prefetchEpoch,
+          'warmupLeft': _warmupLeft,
           'failStreak': _consecutiveFailures,
         });
         return;
@@ -538,7 +623,7 @@ class FastProxyServer {
       }
     } catch (e) {
       stats.errors++;
-      _markFail();
+      _markFail(reason: '内部异常');
       try {
         req.response.statusCode = HttpStatus.internalServerError;
         await req.response.close();
@@ -659,7 +744,7 @@ class FastProxyServer {
     final bytes = buf.takeBytes();
     if (tooLarge) {
       stats.errors++;
-      _markFail();
+      _markFail(reason: 'playlist 超时/超限');
       _log('playlist 读取超时/超限，拒绝重写', level: 'error', detail: '$target');
       req.response.statusCode = HttpStatus.badGateway;
       await req.response.close();
@@ -673,8 +758,10 @@ class FastProxyServer {
     final head = text.trimLeft();
     if (!head.startsWith('#EXTM3U')) {
       // 探针通过却仍不是清单（极少数：前 8 字节是 #EXTM3U 但主体是垃圾）
+      // ★ v2.9.14：这是源站给了坏内容（登录墙 / 错误页），不是代理故障 ——
+      //   若计入熔断，一个「整站都回 HTML」的源就能把代理整体关掉。
       stats.errors++;
-      _markFail();
+      _markUpstreamError();
       _lastBadPlaylist = head.length > 300 ? head.substring(0, 300) : head;
       _log(
         'playlist 不是 m3u8，拒绝重写',
@@ -1048,9 +1135,15 @@ class FastProxyServer {
     final key = target.toString();
     final rangeHeader = req.headers.value(HttpHeaders.rangeHeader);
 
+    // ★ v2.9.14：跳片检测 —— 拖动进度条 / 切集时播放器要的片号是跳变的。
+    //   这时必须把「还在排队但已经没用」的旧预取作废，并进入降档期，
+    //   否则后台会用 3 条连接把 6 片旧数据拉满，播放器要的目标片抢不到带宽。
+    _noteServedIdx(group, idx);
+
     final hit = _cache.get(key);
     if (hit != null) {
       stats.cacheHits++;
+      _markOk(); // 命中是「代理确实在工作」的最硬证据
       await _writeBytes(req, hit.bytes, hit.contentType, rangeHeader);
       // 命中也要推进窗口：用户可能直接从第 20 片开始（拖动进度条），
       // 此时起播那次预取的第 0-5 片全是无效数据。
@@ -1162,11 +1255,14 @@ class FastProxyServer {
         _cache.put(key, _CacheEntry(buf.takeBytes(), ct));
         _markOk();
       } else if (!broken) {
-        // 上游提前结束但连接没报错 —— 源站给了个短包，也算一次异常
+        // 上游提前结束但连接没报错 —— 源站给了个短包。
+        // ★ v2.9.14：这是源站的问题，记上游错误，不推进熔断。
         stats.errors++;
-        _markFail();
+        _markUpstreamError();
       } else {
-        _markFail();
+        // ★ v2.9.14：broken 是「播放器端断开」—— seek / 切源 / 退出时必然发生，
+        //   旧实现把它计成代理失败，拖几次进度条就能把代理自己拖进熔断。
+        _markClientAbort();
       }
       try {
         await res.close();
@@ -1290,7 +1386,11 @@ class FastProxyServer {
     String where,
   ) async {
     stats.errors++;
-    _markFail();
+    // ★ v2.9.14：上游 4xx/5xx 是**源站**的问题（死链、防盗链、限速），
+    //   代理只是老实把状态码透传回去让播放器切源。
+    //   旧实现把它计入熔断：一条失效的 share 链接被播放器重试 8 次
+    //   （日记 12:29:08~12:29:31 那八条 404），就把整场会话的加速关掉了。
+    _markUpstreamError();
     _log('$where ${up.statusCode}', level: 'warn', detail: '$target');
 
     final res = req.response;
@@ -1489,6 +1589,27 @@ class FastProxyServer {
 
   // ------------------------------------------------------------------ 预取
 
+  /// ★ v2.9.14：识别「跳片」并做两件事。
+  ///
+  ///   ① `_prefetchEpoch++` —— 让排队中还没开跑的旧预取任务作废；
+  ///   ② 进入降档期 `_warmupLeft` —— 接下来几片只预取 2 片。
+  ///
+  /// 判据：同一 group 内序号不是「上一片 + 1」。
+  /// 正常顺序播放永远连续；拖动进度条、点章节、切集都会跳。
+  /// 起播后第一片（没有上一片记录）不算跳片。
+  void _noteServedIdx(String? group, int idx) {
+    if (group == null || idx < 0) return;
+    final prev = _lastServedIdx[group];
+    _lastServedIdx[group] = idx;
+    if (prev == null || idx == prev + 1 || idx == prev) return;
+    _prefetchEpoch++;
+    _warmupLeft = 3;
+    _log(
+      '跳片 $prev → $idx：作废旧预取窗口，接下来 3 片降档预取',
+      level: 'info',
+    );
+  }
+
   void _prefetch(List<String> segs) {
     final window = segs.length < preloadWindow ? segs.length : preloadWindow;
     _prefetchRange(segs, 0, window);
@@ -1504,8 +1625,17 @@ class FastProxyServer {
     final segs = _groups[group];
     if (segs == null || segs.isEmpty) return;
 
+    // ★ v2.9.14：seek 后的降档期只前视 2 片。
+    //   拖动进度条时播放器几乎立刻要下一片，此时 6 片预取（最多 18MB）
+    //   会把带宽吃满，目标片反而排在后面 —— 表现就是「快进卡、没速度」。
+    var ahead = preloadAhead;
+    if (_warmupLeft > 0) {
+      _warmupLeft--;
+      ahead = 2;
+    }
+
     final from = idx + 1;
-    final to = idx + 1 + preloadAhead;
+    final to = idx + 1 + ahead;
     _prefetchRange(
       segs,
       from < 0 ? 0 : from,
@@ -1524,6 +1654,8 @@ class FastProxyServer {
     //   ② 队列上限。预取的作用是「让下一片更快」，不是「把上行跑满」。
     //      超过 并发数*3 就丢弃本次推窗 —— 播放器真来要时再回源。
     final cap = prefetchConcurrency * 3;
+    // ★ v2.9.14：记下入队时的世代，执行前比对，跳片后旧任务直接作废。
+    final epoch = _prefetchEpoch;
 
     for (var i = from; i < toExclusive; i++) {
       if (_prefetchQueued >= cap) return;
@@ -1535,6 +1667,8 @@ class FastProxyServer {
       unawaited(
         _prefetchSem.guard(() async {
           try {
+            // 排队期间发生了跳片 —— 这一片很可能已经不是用户要看的位置了
+            if (epoch != _prefetchEpoch) return;
             // 独立的预取连接池：预取再慢也抢不走播放器的 6 条连接
             final fetched = await _fetch(Uri.parse(u), client: _prefetchClient);
             final cl = fetched.resp.contentLength;

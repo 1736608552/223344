@@ -269,10 +269,93 @@ Future<void> main() async {
     '${stats['prefetchMB']}MB',
   );
 
+  // ---- 7. ★ v2.9.14 熔断口径：上游 404 不得把代理关掉
+  //
+  //   线上日记（12:29）里，播放器重试一条已失效的 share 链接，源站连回
+  //   8 次 404；旧实现把这 8 次算成代理故障 → 熔断 → 整场会话的加速被关掉
+  //   （之后连正常源也 proxied=false），用户看到的就是「正常播放不卡、
+  //   一快进就卡、还没速度」。这条断言把口径钉死。
+  final br = FastProxyServer(
+    preloadWindow: 0,
+    preloadAhead: 0,
+    prefetchConcurrency: 1,
+  );
+  await br.start();
+
+  final deadStatuses = <int>[];
+  var degradedMidway = false;
+  for (var i = 0; i < 10; i++) {
+    final u = br.playlistUrlFor('$upBase/dead/index.m3u8');
+    if (u == null) {
+      degradedMidway = true;
+      break;
+    }
+    final r = await hc.getUrl(Uri.parse(u)).then((x) => x.close());
+    deadStatuses.add(r.statusCode);
+    await r.drain<void>();
+  }
+  _check(
+    '死链 404 原样透传 10 次',
+    deadStatuses.length == 10 && deadStatuses.every((s) => s == 404),
+    deadStatuses.join(','),
+  );
+  _check('上游 404 不触发熔断', !degradedMidway);
+
+  var bstats = await _stats(hc, br.port);
+  _check(
+    'upstreamErrors >= 10',
+    (bstats['upstreamErrors'] as num) >= 10,
+    '${bstats['upstreamErrors']}',
+  );
+  _check(
+    'failStreak 仍为 0（404 不计分）',
+    (bstats['failStreak'] as num) == 0,
+    '${bstats['failStreak']}',
+  );
+
+  final goodAgain = br.playlistUrlFor('$upBase/index.m3u8');
+  _check('坏源之后好源仍然走代理', goodAgain != null);
+
+  // ---- 8. ★ v2.9.14 跳片（seek）识别：预取世代必须 +1
+  //
+  //   拖动进度条时播放器要的片号是跳变的。旧实现不做区分，后台继续用
+  //   3 条连接下载**旧位置**的 6 片，把上行吃满，目标片反而抢不到带宽。
+  //   跳变检测 + 世代作废 + 降档预取就是这条的落点。
+  final pl2 = await hc.getUrl(Uri.parse(goodAgain!)).then((x) => x.close());
+  final body2 = await utf8.decodeStream(pl2);
+  final segs2 = const LineSplitter()
+      .convert(body2)
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty && !e.startsWith('#'))
+      .toList();
+  for (final i in <int>[6, 2]) {
+    final r = await hc.getUrl(Uri.parse(segs2[i])).then((x) => x.close());
+    await r.drain<void>();
+  }
+  bstats = await _stats(hc, br.port);
+  _check(
+    '跳片后预取世代 +1',
+    (bstats['prefetchEpoch'] as num) >= 1,
+    '${bstats['prefetchEpoch']}',
+  );
+  _check(
+    '跳片不推进熔断',
+    (bstats['failStreak'] as num) == 0,
+    '${bstats['failStreak']}',
+  );
+  br.stop();
+
   busy.stop();
   await upstream.close(force: true);
 
   print('');
   print('passed=$_passed failed=$_failed');
   exit(_failed == 0 ? 0 : 1);
+}
+
+Future<Map<String, dynamic>> _stats(HttpClient hc, int port) async {
+  final r = await hc
+      .getUrl(Uri.parse('http://127.0.0.1:$port/__stats'))
+      .then((x) => x.close());
+  return jsonDecode(await utf8.decodeStream(r)) as Map<String, dynamic>;
 }
