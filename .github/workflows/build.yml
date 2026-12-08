@@ -293,8 +293,8 @@ jobs:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx5120m -XX:+UseG1GC"
         run: |
           cd tv
-          # 只构建要发布的三个变体：TV(standard/hisense) + 车机(standard/car)
-          ./gradlew assembleStandardTvRelease assembleHisenseTvRelease assembleStandardCarRelease --stacktrace
+          # 只构建要发布的四个变体：TV(standard/hisense/lite) + 车机(standard/car)
+          ./gradlew assembleStandardTvRelease assembleHisenseTvRelease assembleLiteTvRelease assembleStandardCarRelease --stacktrace
 
       - name: Prepare TV / Car artifacts
         run: |
@@ -331,6 +331,10 @@ jobs:
           cp "$(pick hisenseTv hisense-tv armeabi-v7a)" "tv_dist/LunaTV-TV-${TAG}-hisense.apk"
           cp "tv_dist/LunaTV-TV-${TAG}-hisense.apk" "tv_dist/LunaTV-TV-hisense.apk"
 
+          # 2b. 低内存渠道（TV 形态，v2.9.17）—— 1.5~2GB / 32 位老机型专用
+          cp "$(pick liteTv lite-tv armeabi-v7a)" "tv_dist/LunaTV-TV-${TAG}-lite.apk"
+          cp "tv_dist/LunaTV-TV-${TAG}-lite.apk" "tv_dist/LunaTV-TV-lite.apk"
+
           # 3. 车机包（触摸屏，独立 applicationId: org.moontechlab.selenetv.car，可与 TV 包共存）
           cp "$(pick standardCar standard-car arm64-v8a)"   "tv_dist/LunaTV-Car-${TAG}-arm64-v8a.apk"
           cp "$(pick standardCar standard-car armeabi-v7a)" "tv_dist/LunaTV-Car-${TAG}-armeabi-v7a.apk"
@@ -340,10 +344,18 @@ jobs:
           echo "Final prepared artifacts:"
           ls -la tv_dist/
 
-          # 车机包缺失说明 flavor 配置或构建挂了，必须显式报错（不再静默少件）
-          for f in "LunaTV-TV-${TAG}-arm64-v8a.apk" "LunaTV-Car-${TAG}-arm64-v8a.apk" "LunaTV-Car-${TAG}-armeabi-v7a.apk"; do
+          # TV / 车机包缺失说明 flavor 配置或构建挂了，必须显式报错（不再静默少件）
+          # v2.9.17：把 TV 的 v7a / hisense / lite 也纳入本 job 自检 —— 以前只查 arm64，
+          #   结果 v7a 打包失败要拖到 release job 的「全平台闸」才发现，白等一整轮。
+          for f in \
+            "LunaTV-TV-${TAG}-arm64-v8a.apk" \
+            "LunaTV-TV-${TAG}-armeabi-v7a.apk" \
+            "LunaTV-TV-${TAG}-hisense.apk" \
+            "LunaTV-TV-${TAG}-lite.apk" \
+            "LunaTV-Car-${TAG}-arm64-v8a.apk" \
+            "LunaTV-Car-${TAG}-armeabi-v7a.apk"; do
             if [[ ! -f "tv_dist/$f" ]]; then
-              echo "::error title=产物缺失::$f 未生成，请检查 device flavor(tv/car) 配置"
+              echo "::error title=产物缺失::$f 未生成，请检查 channel/device flavor 配置"
               exit 1
             fi
           done
@@ -433,13 +445,14 @@ jobs:
           need "TV 端 APK(arm64)" "LunaTV-TV-*-arm64-v8a.apk"  || fail=1
           need "TV 端 APK(v7a)"   "LunaTV-TV-*-armeabi-v7a.apk"|| fail=1
           need "TV 端 APK(hisense)" "LunaTV-TV-*-hisense.apk"  || fail=1
+          need "TV 端 APK(lite)"    "LunaTV-TV-*-lite.apk"     || fail=1
           need "车机端 APK(arm64)"  "LunaTV-Car-*-arm64-v8a.apk"  || fail=1
           need "车机端 APK(v7a)"    "LunaTV-Car-*-armeabi-v7a.apk"|| fail=1
           if [ "$fail" -ne 0 ]; then
             echo "::error title=发布产物不全::五端资产缺件，拒绝发布（避免发出「只有某个平台」的版本）"
             exit 1
           fi
-          echo "九件产物齐全。"
+          echo "十件产物齐全。"
 
       - name: Create or Update GitHub Release
         if: needs.build-android.result == 'success' && needs.build-ios.result == 'success' && needs.build-windows.result == 'success' && needs.build-tv.result == 'success'
@@ -500,7 +513,7 @@ jobs:
                 SHA256SUMS.txt) continue ;;
                 # 同一份包的无版本号别名（构建目录里顺手复制的那份）：
                 #   带 tag 的正式名已存在时整行跳过，免得读成「这个版本发了两份 TV 包」
-                LunaTV-TV-arm64-v8a.apk|LunaTV-TV-armeabi-v7a.apk|LunaTV-TV-hisense.apk)
+                LunaTV-TV-arm64-v8a.apk|LunaTV-TV-armeabi-v7a.apk|LunaTV-TV-hisense.apk|LunaTV-TV-lite.apk)
                   [ -f "release_dist/LunaTV-TV-${TAG}-${b#LunaTV-TV-}" ] && continue
                   p="TV（遥控器）" ;;
                 LunaTV-Car-arm64-v8a.apk|LunaTV-Car-armeabi-v7a.apk)
@@ -513,6 +526,7 @@ jobs:
                 LunaTV-Mobile-*.ipa)   p="苹果 iOS" ;;
                 LunaTV-PC-*.zip)       p="Windows PC" ;;
                 LunaTV-TV-*-hisense.apk) p="TV · 海信渠道" ;;
+                LunaTV-TV-*-lite.apk)    p="TV · 低内存版" ;;
                 LunaTV-TV-*)           p="TV（遥控器）" ;;
                 LunaTV-Car-*)           p="车机（触摸屏）" ;;
                 # 构建目录带出来的原始名：同一份包，带 tag 的正式名已在表里时跳过，

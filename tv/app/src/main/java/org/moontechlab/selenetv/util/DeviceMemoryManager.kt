@@ -10,6 +10,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
 import coil.ImageLoader
+import org.moontechlab.selenetv.BuildConfig
 import org.moontechlab.selenetv.service.AppDataService
 import org.moontechlab.selenetv.service.UpdateService
 
@@ -42,9 +43,19 @@ object DeviceMemoryManager {
     }
 
     /**
-     * 综合判断是否属于受限内存设备（海信电视、低内存 TV、32 位 armv7a 芯片机型或堆内存受限设备）
+     * 综合判断是否属于受限内存设备（海信/低内存渠道包、低内存 TV、32 位芯片或堆内存受限设备）
      */
     fun isConstrainedMemoryDevice(context: Context): Boolean {
+        // 0. ★ v2.9.17：渠道包优先。lite / hisense 两个包本身就是「低内存配置」的产物，
+        //    直接认定为受限，不再往下跑运行时探测。
+        //    原因：下面的 4/5 条判据在部分定制 ROM 上并不可靠 —— 有些 32 位固件把
+        //    SUPPORTED_ABIS 报成含 64 位字符串（系统是 32 位、ABI 列表却是 64），
+        //    于是「非 64 位 → 受限」这条永远不命中；而 maxMemory 也可能因为厂商
+        //    加大了 heapgrowthlimit 而超过 192MB。渠道包是唯一确定的信号。
+        if (BuildConfig.SMALL_CACHE_POOL) {
+            return true
+        }
+
         // 1. 海信电视（由于系统的低内存杀手策略和较低的 heapgrowthlimit，直接归入受限保护级别）
         if (isHisenseDevice(context)) {
             return true

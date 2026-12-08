@@ -61,7 +61,22 @@ android {
             dimension = "channel"
             applicationIdSuffix = ".hisense"
             versionNameSuffix = "-hisense"
-            // 海信/VIDAA 与需要低内存保护的机型统一走这个包：池 8MB / 单片 6MB / 预取 1+2。
+            // 海信/VIDAA 电视专用：池 8MB / 单片 6MB / 预取 1+2。
+            buildConfigField("boolean", "SMALL_CACHE_POOL", "true")
+        }
+        // v2.9.17: TV 低内存版（lite）—— 独立渠道包，专给「硬件下限」机型。
+        //   触发机型：1.5~2GB RAM / 32 位固件 / 老 Android（如小米电视4A MITV4-ANSMO，
+        //   Amlogic S905 系列 + Android 6.0.1 + 1.59GB）。这类设备播放普通采集源时，
+        //   标准包的「32MB 池 + 12MB 单片 + 4+6 预取」在缓冲阶段峰值可达 ~120MB 堆外，
+        //   32 位进程地址空间 + 192MB dalvik 上限撑不住，会被 LMK 直接杀进程（无 FATAL）。
+        //
+        //   与海信包的关系：同样是收紧档（SMALL_CACHE_POOL=true），但语义分开 ——
+        //   海信包 = 品牌适配，lite 包 = 硬件下限适配。两者 applicationId 不同，
+        //   可以并存安装，互不覆盖对方数据。
+        create("lite") {
+            dimension = "channel"
+            applicationIdSuffix = ".lite"
+            versionNameSuffix = "-lite"
             buildConfigField("boolean", "SMALL_CACHE_POOL", "true")
         }
         create("tv") {
