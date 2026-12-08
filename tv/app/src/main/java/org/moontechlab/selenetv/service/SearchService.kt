@@ -62,7 +62,11 @@ object SearchService {
     //   handleTimeout() → 只发 Error，把已经搜到的采集源结果也一起判死。
     //   用户的体感就是「搜短剧名什么都没有」。
     private const val SHORT_DRAMA_WAIT_MS = 4500L      // TV 直连：采集源结束后最多再等 4.5s
-    private const val SHORT_DRAMA_TAIL_WAIT_MS = 2500L // 服务端聚合：SSE 收尾前最多再等 2.5s
+    // ★ v2.9.17：服务端聚合收尾等待必须 >= 短剧自身的 readTimeout（ShortDramaService
+    //   搜索接口 4000/4500），否则会出现「短剧还在跑、等待窗口先到点、finally 把它 cancel 掉」
+    //   —— 短剧接口慢 1~2s 就必然丢结果，表现为「聚合搜不到短剧」而直连能搜到。
+    //   注意 join() 是「完成即返回」，提高上限不会让正常情况多等，只在短剧真的慢时才多等。
+    private const val SHORT_DRAMA_TAIL_WAIT_MS = 4500L // 服务端聚合：SSE 收尾前最多再等 4.5s
 
     // 搜索运行在服务自有的 scope 上，stopSearch 才能真正持有并取消 Job
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -393,12 +397,18 @@ object SearchService {
 
             val code = connection.responseCode
             if (code == 401) {
+                // ★ v2.9.17：短剧是直连红果官方接口的，不依赖服务端登录态。
+                //   服务端鉴权失败不该连带把短剧结果一起丢掉 —— 先把短剧那一路
+                //   等回来（它自己的 Results 事件已经 emit 给 UI 了），再报服务端错误。
+                withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
                 _eventFlow.emit(SearchEvent.Error("登录状态失效，请重新登录"))
                 _eventFlow.emit(SearchEvent.Complete)
                 _isSearching = false
                 return@withContext
             }
             if (code < 200 || code >= 300) {
+                // 同上：服务端挂了 / 版本不支持 SSE，短剧仍然可用，先把它等回来
+                withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
                 val msg = if (code == 404)
                     "服务端不支持流式聚合搜索，请检查后端版本"
                 else
@@ -511,6 +521,11 @@ object SearchService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // ★ v2.9.17：服务端连不上 / 抛异常时，短剧那一路往往还在跑。
+            //   它直连红果、与这次失败无关 —— 先等它把结果 emit 出来，
+            //   否则「服务端一挂，连短剧都搜不到」。用户主动取消（Cancellation）
+            //   走上面那条分支，仍是立即 cancel。
+            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
             _eventFlow.emit(SearchEvent.Error("服务端搜索异常: ${e.message}"))
             _eventFlow.emit(SearchEvent.Complete)
             _isSearching = false
