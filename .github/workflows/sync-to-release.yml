@@ -41,17 +41,14 @@ jobs:
           if [ -f "LunaTV-TV-${TAG}-hisense.apk" ]; then
             cp "LunaTV-TV-${TAG}-hisense.apk" "LunaTV-TV-hisense.apk"
           fi
-          if [ -f "LunaTV-TV-${TAG}-lite.apk" ]; then
-            cp "LunaTV-TV-${TAG}-lite.apk" "LunaTV-TV-lite.apk"
-          fi
 
-          # 重新生成全量 13 包的校验清单
-          # （v2.9.19 起 lite 渠道不再编译，LunaTV-TV-lite.apk 是标准 v7a 的副本，资产数量不变）
+          # 重新生成全量校验清单
+          # （v2.9.20 起 lite 渠道与其资产名一并删除，这里不再复制 LunaTV-TV-lite.apk）
           rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          echo "同步上传全部 13+1 资产到目标发布中心 $DST_REPO (源仓库 223344 不发布)..."
+          echo "同步上传全部 16+1 资产到目标发布中心 $DST_REPO (源仓库 223344 不发布)..."
           gh release upload "$TAG" * --clobber --repo "$DST_REPO"
 
           echo "验证目标仓库资产列表:"

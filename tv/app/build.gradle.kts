@@ -69,8 +69,7 @@ android {
         //   池 8MB / 单片 6MB / 预取 1+2），唯一区别只有 applicationIdSuffix 与
         //   versionNameSuffix —— 维持一个独立 flavor，产出的是同一份逻辑的第二份
         //   30MB APK，没有额外收益。
-        //   发布资产里的 `LunaTV-TV-*-lite.apk` 仍然存在，但已改为标准 v7a 包的副本
-        //   （见 build.yml 的 2b 段），旧链接照旧能下到可用的 armv7a 电视包。
+        //   v2.9.20 起连资产名一并删除：发布页不再有 `-lite.apk`，也不再有它的副本。
         create("tv") {
             dimension = "device"
             buildConfigField("boolean", "CAR_TOUCH", "false")

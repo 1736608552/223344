@@ -294,9 +294,9 @@ jobs:
         run: |
           cd tv
           # 只构建要发布的三个变体：TV(standard/hisense) + 车机(standard/car)
-          # v2.9.19：lite 渠道停止编译。它与海信包的池参数完全一致（8MB/6MB/1+2），
-          #   唯一区别只是 applicationId 后缀，多编一份等于多发一份 30MB 的重复包。
-          #   发布资产里的 -lite.apk 仍在，内容改为标准 v7a 的副本（见下方 2b 段）。
+          # v2.9.20：lite 渠道彻底移除（v2.9.19 已停编，本版连资产名一起删除）。
+          #   它的池参数与海信包完全一致（8MB/6MB/1+2），唯一区别只是 applicationId 后缀，
+          #   保留只是在发布页多一份 30MB 的重复包。
           ./gradlew assembleStandardTvRelease assembleHisenseTvRelease assembleStandardCarRelease --stacktrace
 
       - name: Prepare TV / Car artifacts
@@ -334,13 +334,6 @@ jobs:
           cp "$(pick hisenseTv hisense-tv armeabi-v7a)" "tv_dist/LunaTV-TV-${TAG}-hisense.apk"
           cp "tv_dist/LunaTV-TV-${TAG}-hisense.apk" "tv_dist/LunaTV-TV-hisense.apk"
 
-          # 2b. 「lite」资产只保留名字，内容改为标准 v7a（v2.9.19 起不再编译 lite 渠道）
-          #   旧链接 / 旧脚本仍按 LunaTV-TV-lite.apk 取包，取到的就是标准 armv7a 电视包。
-          #   注意：标准包 applicationId 是 org.moontechlab.selenetv，与旧 .lite 包不同，
-          #   已装 .lite 的用户属于换包安装（不会覆盖升级，数据不迁移）。
-          cp "tv_dist/LunaTV-TV-${TAG}-armeabi-v7a.apk" "tv_dist/LunaTV-TV-${TAG}-lite.apk"
-          cp "tv_dist/LunaTV-TV-${TAG}-armeabi-v7a.apk" "tv_dist/LunaTV-TV-lite.apk"
-
           # 3. 车机包（触摸屏，独立 applicationId: org.moontechlab.selenetv.car，可与 TV 包共存）
           cp "$(pick standardCar standard-car arm64-v8a)"   "tv_dist/LunaTV-Car-${TAG}-arm64-v8a.apk"
           cp "$(pick standardCar standard-car armeabi-v7a)" "tv_dist/LunaTV-Car-${TAG}-armeabi-v7a.apk"
@@ -351,13 +344,12 @@ jobs:
           ls -la tv_dist/
 
           # TV / 车机包缺失说明 flavor 配置或构建挂了，必须显式报错（不再静默少件）
-          # v2.9.17：把 TV 的 v7a / hisense / lite 也纳入本 job 自检 —— 以前只查 arm64，
+          # v2.9.17：把 TV 的 v7a / hisense 也纳入本 job 自检 —— 以前只查 arm64，
           #   结果 v7a 打包失败要拖到 release job 的「全平台闸」才发现，白等一整轮。
           for f in \
             "LunaTV-TV-${TAG}-arm64-v8a.apk" \
             "LunaTV-TV-${TAG}-armeabi-v7a.apk" \
             "LunaTV-TV-${TAG}-hisense.apk" \
-            "LunaTV-TV-${TAG}-lite.apk" \
             "LunaTV-Car-${TAG}-arm64-v8a.apk" \
             "LunaTV-Car-${TAG}-armeabi-v7a.apk"; do
             if [[ ! -f "tv_dist/$f" ]]; then
@@ -451,14 +443,13 @@ jobs:
           need "TV 端 APK(arm64)" "LunaTV-TV-*-arm64-v8a.apk"  || fail=1
           need "TV 端 APK(v7a)"   "LunaTV-TV-*-armeabi-v7a.apk"|| fail=1
           need "TV 端 APK(hisense)" "LunaTV-TV-*-hisense.apk"  || fail=1
-          need "TV 端 APK(lite)"    "LunaTV-TV-*-lite.apk"     || fail=1
           need "车机端 APK(arm64)"  "LunaTV-Car-*-arm64-v8a.apk"  || fail=1
           need "车机端 APK(v7a)"    "LunaTV-Car-*-armeabi-v7a.apk"|| fail=1
           if [ "$fail" -ne 0 ]; then
             echo "::error title=发布产物不全::五端资产缺件，拒绝发布（避免发出「只有某个平台」的版本）"
             exit 1
           fi
-          echo "十件产物齐全。"
+          echo "八件产物齐全。"
 
       - name: Create or Update GitHub Release
         if: needs.build-android.result == 'success' && needs.build-ios.result == 'success' && needs.build-windows.result == 'success' && needs.build-tv.result == 'success'
@@ -519,7 +510,7 @@ jobs:
                 SHA256SUMS.txt) continue ;;
                 # 同一份包的无版本号别名（构建目录里顺手复制的那份）：
                 #   带 tag 的正式名已存在时整行跳过，免得读成「这个版本发了两份 TV 包」
-                LunaTV-TV-arm64-v8a.apk|LunaTV-TV-armeabi-v7a.apk|LunaTV-TV-hisense.apk|LunaTV-TV-lite.apk)
+                LunaTV-TV-arm64-v8a.apk|LunaTV-TV-armeabi-v7a.apk|LunaTV-TV-hisense.apk)
                   [ -f "release_dist/LunaTV-TV-${TAG}-${b#LunaTV-TV-}" ] && continue
                   p="TV（遥控器）" ;;
                 LunaTV-Car-arm64-v8a.apk|LunaTV-Car-armeabi-v7a.apk)
@@ -532,7 +523,6 @@ jobs:
                 LunaTV-Mobile-*.ipa)   p="苹果 iOS" ;;
                 LunaTV-PC-*.zip)       p="Windows PC" ;;
                 LunaTV-TV-*-hisense.apk) p="TV · 海信渠道" ;;
-                LunaTV-TV-*-lite.apk)    p="TV · 兼容包（同标准 v7a）" ;;
                 LunaTV-TV-*)           p="TV（遥控器）" ;;
                 LunaTV-Car-*)           p="车机（触摸屏）" ;;
                 # 构建目录带出来的原始名：同一份包，带 tag 的正式名已在表里时跳过，

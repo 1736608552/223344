@@ -142,8 +142,8 @@ object FastStreamProxy {
         //   海信包（hisense，applicationId 带 .hisense）      → 8MB 池 / 6MB 单片 / 预取 1+2
         // 这样低内存策略只作用于这条特殊渠道，不会因为某台 32 位机器命中
         // isConstrainedMemoryDevice 就把所有 v7 用户的缓存一起砍掉。
-        // （v2.9.19 起 lite 渠道下线，发布资产里的 -lite.apk 改成了标准 v7a 的副本，
-        //   所以线上不再存在「池参数相同、包名不同」的第二个包。）
+        // （v2.9.19 停编 lite 渠道，v2.9.20 起连资产名一并删除，
+        //   所以线上只存在标准包与海信包两种池参数。）
         //
         // 日志里打 packageName 而不是固定的 "hisense"/"standard"：一旦将来再出现
         // 第三个收紧档渠道，按布尔值写死渠道名会把两个包打成一模一样的日志，
