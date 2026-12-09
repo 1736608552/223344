@@ -106,6 +106,13 @@ jobs:
       - name: history merge probe (播放历史按剧合并)
         run: dart run tool/history_merge_probe.dart
 
+      # v2.9.21：源浏览器分页元数据解析。采集站的 page / limit 常是字符串
+      #   （光速专线 ?ac=videolist 返回 "page":"1"、"limit":"20"），旧写法
+      #   `(v as num?)` 直接抛 TypeError，整页解析失败 → 界面报「网络不通」。
+      #   探针同时钉住「旧写法必须抛」这条根因，防止有人改回去。
+      - name: source browser meta probe (分页字段字符串容错)
+        run: dart run tool/source_browser_meta_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest

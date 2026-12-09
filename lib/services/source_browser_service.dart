@@ -32,6 +32,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/search_resource.dart';
 import '../models/source_browser.dart';
+import '../utils/json_num.dart';
 import 'http_shared.dart';
 
 /// 源浏览器 (分页) 列表结果
@@ -47,6 +48,12 @@ class SourceBrowserService {
   //   同一进程内切分类/翻页不重复打源 API. 进程退出自动清.
   static const Duration _cacheTtl = Duration(minutes: 5);
   static final Map<String, _CacheEntry<dynamic>> _cache = {};
+
+  /// v2.9.21: 最近一次失败的具体原因（HTTP 码 / 异常 / 解析错误）。
+  ///   以前失败一律返 null，界面只能写「源 API 错误 / 网络不通」，
+  ///   连是 404、超时还是字段类型不对都分不出，现场排查全靠猜。
+  ///   UI 在 _loadPage 失败后读它拼到错误条上。
+  static String lastError = '';
 
   // -------- cache helpers --------
 
@@ -233,11 +240,12 @@ class SourceBrowserService {
         .where((it) => it.id.isNotEmpty && it.title.isNotEmpty)
         .toList();
     final metaJson = data['meta'] as Map<String, dynamic>? ?? const {};
+    // v2.9.21: 服务端可能原样透传源字段（page/limit 是字符串），一并宽松取整
     final meta = SourceBrowserPageMeta(
-      page: (metaJson['page'] as num?)?.toInt() ?? 1,
-      pageCount: (metaJson['pagecount'] as num?)?.toInt() ?? 1,
-      total: (metaJson['total'] as num?)?.toInt() ?? items.length,
-      limit: (metaJson['limit'] as num?)?.toInt() ?? 20,
+      page: jsonInt(metaJson['page'], fallback: 1),
+      pageCount: jsonInt(metaJson['pagecount'], fallback: 1),
+      total: jsonInt(metaJson['total'], fallback: items.length),
+      limit: jsonInt(metaJson['limit'], fallback: 20),
     );
     final page = SourceBrowserPage(items: items, meta: meta);
     _setCached(key, page);
@@ -255,21 +263,35 @@ class SourceBrowserService {
     final json = await _getJson(url, timeout: timeout);
     if (json == null) return null;
 
-    if (json['list'] is! List) return null;
-    final items = (json['list'] as List)
-        .whereType<Map<String, dynamic>>()
-        .map(SourceBrowserItem.fromJson)
-        .where((it) => it.id.isNotEmpty && it.title.isNotEmpty)
-        .toList();
-    final meta = SourceBrowserPageMeta(
-      page: (json['page'] as num?)?.toInt() ?? 1,
-      pageCount: (json['pagecount'] as num?)?.toInt() ?? 1,
-      total: (json['total'] as num?)?.toInt() ?? items.length,
-      limit: (json['limit'] as num?)?.toInt() ?? 20,
-    );
-    final page = SourceBrowserPage(items: items, meta: meta);
-    _setCached(key, page);
-    return page;
+    // v2.9.21: 整段解析包 try/catch —— 以前 meta 里一个字符串字段就能让整页
+    //   抛 TypeError，被 _loadPage 的 catch 吞成「网络不通」，误导排查。
+    //   现在单条坏数据只丢那一条，元数据字段宽松取整，真失败会写 lastError。
+    try {
+      if (json['list'] is! List) {
+        lastError = '源返回缺少 list 字段 (code=${json['code']} '
+            'msg=${json['msg']})';
+        return null;
+      }
+      final items = (json['list'] as List)
+          .whereType<Map<String, dynamic>>()
+          .map(SourceBrowserItem.fromJson)
+          .where((it) => it.id.isNotEmpty && it.title.isNotEmpty)
+          .toList();
+      final meta = SourceBrowserPageMeta(
+        page: jsonInt(json['page'], fallback: 1),
+        pageCount: jsonInt(json['pagecount'], fallback: 1),
+        total: jsonInt(json['total'], fallback: items.length),
+        limit: jsonInt(json['limit'], fallback: 20),
+      );
+      final page = SourceBrowserPage(items: items, meta: meta);
+      lastError = '';
+      _setCached(key, page);
+      return page;
+    } catch (e) {
+      lastError = '解析源响应失败: $e';
+      if (kDebugMode) debugPrint('[SourceBrowser] parse err url=$url e=$e');
+      return null;
+    }
   }
 
   /// GET 拿 JSON, 失败返 null.
@@ -282,6 +304,7 @@ class SourceBrowserService {
           .get(Uri.parse(url), headers: HttpShared.jsonHeaders())
           .timeout(timeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        lastError = '源返回 HTTP ${response.statusCode}';
         if (kDebugMode) {
           debugPrint(
               '[SourceBrowser] HTTP ${response.statusCode} url=$url');
@@ -290,11 +313,14 @@ class SourceBrowserService {
       }
       final decoded = HttpShared.parseJson(HttpShared.decodeBody(response));
       if (decoded is Map<String, dynamic>) return decoded;
+      lastError = '源返回的不是 JSON 对象';
       return null;
     } on TimeoutException {
+      lastError = '源请求超时（${timeout.inSeconds}s）';
       if (kDebugMode) debugPrint('[SourceBrowser] timeout url=$url');
       return null;
     } catch (e) {
+      lastError = '源请求异常: $e';
       if (kDebugMode) debugPrint('[SourceBrowser] err url=$url e=$e');
       return null;
     }

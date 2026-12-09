@@ -216,9 +216,14 @@ class _SourceBrowserScreenState extends State<SourceBrowserScreen> {
       setState(() {
         _isLoadingCategories = false;
         _categories = const [];
-        _error = cats == null
-            ? '加载分类失败 (源 API `?ac=list` 错误)'
-            : '该源无分类 (可能 API 不支持 `?ac=list`)';
+        if (cats == null) {
+          final reason = SourceBrowserService.lastError.trim();
+          _error = reason.isEmpty
+              ? '加载分类失败 (源 API `?ac=list` 错误)'
+              : '加载分类失败：$reason';
+        } else {
+          _error = '该源无分类 (可能 API 不支持 `?ac=list`)';
+        }
       });
     }
   }
@@ -274,6 +279,8 @@ class _SourceBrowserScreenState extends State<SourceBrowserScreen> {
           : await SourceBrowserService.search(r,
               query: _searchQuery, page: page);
     } catch (e) {
+      // v2.9.21: 兜底异常也记下来，别让错误条显示上一次的陈旧原因
+      SourceBrowserService.lastError = '客户端异常: $e';
       result = null;
     } finally {
       if (!mounted) return;
@@ -282,7 +289,13 @@ class _SourceBrowserScreenState extends State<SourceBrowserScreen> {
         _isLoadingMore = false;
         if (result == null) {
           if (!isLoadMore) {
-            _error = '加载失败 (源 API 错误 / 网络不通)';
+            // v2.9.21: 把 service 记下的具体原因带出来（HTTP 码 / 超时 / 解析错误），
+            //   不再一律写「网络不通」—— 上次这个源就是 page 字段是字符串导致
+            //   解析抛 TypeError，被这句话盖成了网络问题。
+            final reason = SourceBrowserService.lastError.trim();
+            _error = reason.isEmpty
+                ? '加载失败 (源 API 错误 / 网络不通)'
+                : '加载失败：$reason';
           }
         } else {
           _items.addAll(result.items);
@@ -1341,6 +1354,16 @@ class _SourceBrowserScreenState extends State<SourceBrowserScreen> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(_error!, style: TextStyle(fontSize: 13, color: Colors.red.shade600)),
+            ),
+            // v2.9.21: 超时类失败（源站 1~9s 才回）以前只能切分类才能重来
+            TextButton(
+              onPressed: _isLoadingPage ? null : () => _loadPage(),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text('重试', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),

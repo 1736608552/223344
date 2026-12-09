@@ -11,6 +11,8 @@
 
 import 'package:flutter/foundation.dart';
 
+import '../utils/json_num.dart';
+
 /// 源分类 (e.g. 电影/剧集/动漫/综艺/纪录片/短剧)
 /// 来自源 API `?ac=list` 返回的 class[].type_id / type_name.
 @immutable
@@ -160,11 +162,13 @@ class SourceBrowserPageMeta {
   });
 
   factory SourceBrowserPageMeta.fromJson(Map<String, dynamic> json) {
+    // v2.9.21: 源的 page / limit 常是字符串（"1" / "20"），旧写法 `as num?`
+    //   会抛 TypeError，导致整页列表解析失败 → 界面报「加载失败」。改宽松取整。
     return SourceBrowserPageMeta(
-      page: (json['page'] as num?)?.toInt() ?? 1,
-      pageCount: (json['pagecount'] as num?)?.toInt() ?? 1,
-      total: (json['total'] as num?)?.toInt() ?? 0,
-      limit: (json['limit'] as num?)?.toInt() ?? 20,
+      page: jsonInt(json['page'], fallback: 1),
+      pageCount: jsonInt(json['pagecount'], fallback: 1),
+      total: jsonInt(json['total'], fallback: 0),
+      limit: jsonInt(json['limit'], fallback: 20),
     );
   }
 
