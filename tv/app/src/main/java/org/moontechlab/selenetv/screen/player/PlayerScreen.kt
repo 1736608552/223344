@@ -1170,7 +1170,14 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         }
 
         // 面板打开时压暗画面（手动 Animatable，scale=1，见上方说明）
-        val dim = dimAnim.value
+        // ★ v2.9.23：压暗值必须由 panelOpen 兜底，不能只看 Animatable 的当前值。
+        //   Animatable.animateTo 在协程被取消（快速开关面板 / 播放页在 Dialog 里被重组 /
+        //   窗口暂停导致 withFrameNanos 停摆）时，会停在中间值不归位；这一层是全屏
+        //   Color.Black.copy(alpha=dim)，一旦卡在 0.5，画面会**永久**暗一半 ——
+        //   用户报的「播放画面偏黑、N1 盒子也一样」就是这个形态：UI 元素也跟着暗，
+        //   因为它是画在 SurfaceView 之上的一层 Compose 遮罩，不是视频本身。
+        //   锁上 panelOpen 之后，面板一关 alpha 立即归零，动画只负责过场。
+        val dim = if (panelOpen) dimAnim.value else 0f
         if (dim > 0f) Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = dim)))
 
         PlayPauseFlash(visible = flashVisible, isPlaying = isPlaying)
@@ -1233,7 +1240,9 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         // ── 底部：控制条 + 上拉面板。面板出现时整列变高、底部对齐 → 把控制条上顶。 ──
         // ctrlAlpha：手动 Animatable，scale=1（见上方说明）。整列不再用 animateContentSize，
         // 改由面板容器高度按 panelReveal 逐帧伸缩，底部对齐使控制条随之上顶——同样走 scale=1 的驱动。
-        val ctrlAlpha = ctrlAlphaAnim.value
+        // v2.9.23：同 dim 的处理 —— 控制条 alpha 也由 controlsVisible 兜底，
+        //   避免动画被取消后停在半透明，让「已隐藏」的控制条继续占画面。
+        val ctrlAlpha = if (controlsVisible) ctrlAlphaAnim.value else 0f
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)

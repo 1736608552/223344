@@ -65,6 +65,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:luna_tv/models/skip_segment.dart';
 import 'package:luna_tv/services/skip_segment_service.dart';
 import 'package:luna_tv/utils/device_utils.dart';
+import 'package:luna_tv/utils/source_pin.dart';
 import 'package:luna_tv/utils/window_utils.dart';
 
 /// LunaTV Web 风格播放详情页
@@ -3118,6 +3119,18 @@ class _PlayerScreenState extends State<PlayerScreen>
       bool hasAutoSelected = false;
       bool hasPreferredSelected = false;
 
+      // ★ v2.9.23：入口自带的「确定源」—— source + id 都已知（历史 / 收藏 / 详情页跳转）。
+      //   一旦确定就必须钉死这一条：
+      //     · 它不参与标题/年份过滤（采集站改过名时，标题过滤会把正确结果误杀）
+      //     · 同 source 聚合时它无条件胜出（同一采集站里搜同名剧可能命中另一部片）
+      //     · 自动选中时优先它，且 **id 必须对上**（只对上 source 说明原片没取到，不许顶替）
+      //   用户报的「历史里点《九门》变成别的影片、从剧集里打开却是对的」就是没钉这一条：
+      //   历史只有标题，走跨源重搜；详情页有 source+id，直接选中。
+      //   判定与选取规则抽到 SourcePin（纯函数），由 tool/history_open_pin_probe.dart 钉住。
+      String? pinnedSource;
+      String? pinnedId;
+      bool isPinned(SearchResult r) => SourcePin.isPinned(r, pinnedSource, pinnedId);
+
       // ★ v2.9.11: 取源三档选择抽到 SearchResultRanker.pickPlayableSources，
       //   逻辑（doubanId 逐条并集 → 宽松标题 → 严格标题 → 多数年份重算）
       //   由 tool/source_filter_probe.dart 离线钉住，避免这里改出「手机 3 源
@@ -3137,7 +3150,18 @@ class _PlayerScreenState extends State<PlayerScreen>
       void applyBatch(List<SearchResult> incoming) {
         if (!mounted || incoming.isEmpty) return;
         allRaw.addAll(incoming);
-        final filtered = filterCandidates(allRaw);
+
+        // 钉死的入口条与其余条分开处理：前者原样保留，后者照旧走标题/年份过滤。
+        final pinned = <SearchResult>[];
+        final rest = <SearchResult>[];
+        for (final r in allRaw) {
+          if (isPinned(r)) {
+            if (r.episodes.isNotEmpty) pinned.add(r);
+          } else {
+            rest.add(r);
+          }
+        }
+        final filtered = <SearchResult>[...pinned, ...filterCandidates(rest)];
         if (filtered.isEmpty) return;
 
         bool changed = false;
@@ -3145,7 +3169,12 @@ class _PlayerScreenState extends State<PlayerScreen>
           final k = r.source;
           if (k.isEmpty || r.episodes.isEmpty) continue;
           final prev = bySource[k];
-          if (prev == null || r.episodes.length > prev.episodes.length) {
+          // 钉死条在同 source 下无条件胜出；该 source 已有钉死条时，别的条不许覆盖它。
+          final prevPinned = prev != null && isPinned(prev);
+          final take = isPinned(r) ||
+              (!prevPinned &&
+                  (prev == null || r.episodes.length > prev.episodes.length));
+          if (take) {
             bySource[k] = r;
             changed = true;
           }
@@ -3159,36 +3188,79 @@ class _PlayerScreenState extends State<PlayerScreen>
           _error = null;
         });
 
-        // 优先选中 preferredSource > resumeSourceKey > 首个到达的高速源
-        final preferredKey = (widget.preferredSource != null &&
-                widget.preferredSource!.isNotEmpty)
-            ? widget.preferredSource!
-            : resumeSourceKey;
+        // 优先选中：入口钉死的源 > preferredSource > resumeSourceKey > 首个到达的高速源
+        final preferredKey = (pinnedSource != null && pinnedSource!.isNotEmpty)
+            ? pinnedSource!
+            : ((widget.preferredSource != null &&
+                    widget.preferredSource!.isNotEmpty)
+                ? widget.preferredSource!
+                : resumeSourceKey);
+        // 钉死源时必须 id 也对上。只对上 source 说明「原片没取到、同源里是另一部」，
+        // 这种不许选中 —— 那正是用户看到的错片。
+        final requireId = (pinnedSource != null && pinnedSource == preferredKey)
+            ? pinnedId
+            : null;
+        SearchResult? pickPreferred() {
+          if (preferredKey.isEmpty) return null;
+          final exact = SourcePin.pick(mergedNow, preferredKey, requireId);
+          if (exact != null) return exact;
+          // 钉死源存在且要求 id 对上时，**不允许**退让成「同 source 的另一部片」。
+          // 那一步退让就是用户看到的错片本体，宁可回落成「没选中」再走回退日志。
+          if (requireId != null && requireId.isNotEmpty) return null;
+          return SourcePin.pick(mergedNow, preferredKey, null);
+        }
+
         if (!hasAutoSelected) {
-          SearchResult toSelect = mergedNow.first;
-          if (preferredKey.isNotEmpty) {
-            for (final r in mergedNow) {
-              if (r.source == preferredKey) {
-                toSelect = r;
-                hasPreferredSelected = true;
-                break;
-              }
-            }
-          }
+          final hit = pickPreferred();
+          final toSelect = hit ?? mergedNow.first;
+          if (hit != null) hasPreferredSelected = true;
           hasAutoSelected = true;
           _selectSource(toSelect, episodeIndex: resumeIndex);
+          final isPinnedPick = isPinned(toSelect);
           DiaryService.add(
-              '[SourceFilter] 首源秒出并自动选中: source="${toSelect.source}" eps=${toSelect.episodes.length}');
+              '[SourceFilter] 首源秒出并自动选中: source="${toSelect.source}" id="${toSelect.id}" '
+              'pinned=$isPinnedPick eps=${toSelect.episodes.length}');
+          if (pinnedSource != null && !isPinnedPick) {
+            // 原源原片没取到 → 回落成别的片。这行日志是「打开的不是同一部剧」的唯一线索。
+            DiaryService.add(
+                '[SourceFilter] ⚠ 未取到原源原片(source=$pinnedSource id=$pinnedId)，'
+                '已回退到 "${toSelect.title}" —— 如播放内容不符请手动换源');
+          }
         } else if (!hasPreferredSelected &&
             preferredKey.isNotEmpty &&
             !_isPlaying) {
-          for (final r in mergedNow) {
-            if (r.source == preferredKey) {
-              hasPreferredSelected = true;
-              _selectSource(r, episodeIndex: resumeIndex);
-              break;
-            }
+          // 后续批次到达后才出现的钉死源：允许把当前选中的替换成它（仅在用户尚未操作播放时）。
+          final hit = pickPreferred();
+          if (hit != null) {
+            hasPreferredSelected = true;
+            _selectSource(hit, episodeIndex: resumeIndex);
           }
+        }
+      }
+
+      // ★ v2.9.23：入口带着确定的 source + id —— **先直取这一条**，再谈标题搜索。
+      //   历史 / 收藏 / 继续观看 / 详情页跳转都走这里。拿标题跨源重搜是错片的根源：
+      //   原源没命中就回落到「本次搜到的第一个源」，同源命中多部同名片则取集数最多的那条。
+      //   直取拿到后 applyBatch 会把这条钉住（不参与过滤、同源无条件胜出、自动选中优先）。
+      if (SourcePin.canPin(widget.videoInfo.source, widget.videoInfo.id)) {
+        final ps = widget.videoInfo.source;
+        final pid = widget.videoInfo.id;
+        pinnedSource = ps;
+        pinnedId = pid;
+        try {
+          final direct = await SearchService.getDetailSync(ps, pid);
+          if (!mounted) return;
+          if (direct.isNotEmpty) {
+            DiaryService.add(
+                '[SourceFilter] 入口直取成功: source=$ps id=$pid 命中=${direct.length}');
+            applyBatch(direct);
+          } else {
+            DiaryService.add(
+                '[SourceFilter] 入口直取为空，回退标题搜索: source=$ps id=$pid');
+          }
+        } catch (e) {
+          DiaryService.add(
+              '[SourceFilter] 入口直取异常，回退标题搜索: source=$ps id=$pid err=$e');
         }
       }
 
@@ -3265,8 +3337,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       if (!mounted) return;
 
-      // 终极兜底：如果入口本身带有明确采集源 source + id（非 douban/bangumi），直接拉单源详情
+      // 终极兜底：入口本身带有明确采集源 source + id（非 douban/bangumi），直接拉单源详情。
+      // v2.9.23：`pinnedSource == null` 时才会走到这里 —— 上面已经直取过一次了，
+      //   同一份请求不再打第二遍（详情接口没有缓存，重复打只会拖慢首帧）。
       if (bySource.isEmpty &&
+          pinnedSource == null &&
           widget.videoInfo.source.isNotEmpty &&
           widget.videoInfo.id.isNotEmpty &&
           widget.videoInfo.source != 'douban' &&

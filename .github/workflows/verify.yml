@@ -113,6 +113,14 @@ jobs:
       - name: source browser meta probe (分页字段字符串容错)
         run: dart run tool/source_browser_meta_probe.dart
 
+      # v2.9.23：历史入口打开错片。详情页拿的是 SearchResult（有 source+id），
+      #   历史拿的是 PlayRecord（只有标题）→ 旧流程拿标题跨源重搜，原源没命中就
+      #   回退「第一个到达的源」，同源命中多部同名片则取集数最多的那条。
+      #   探针钉住 SourcePin 三条硬规则，其中最关键一条：
+      #   只对上 source、id 不同的一律不认 —— 那就是错片本体。
+      - name: history open pin probe (入口确定源钉死)
+        run: dart run tool/history_open_pin_probe.dart
+
   kotlin:
     name: kotlin-compile
     runs-on: ubuntu-latest
