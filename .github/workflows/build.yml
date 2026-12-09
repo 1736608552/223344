@@ -293,8 +293,11 @@ jobs:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx5120m -XX:+UseG1GC"
         run: |
           cd tv
-          # 只构建要发布的四个变体：TV(standard/hisense/lite) + 车机(standard/car)
-          ./gradlew assembleStandardTvRelease assembleHisenseTvRelease assembleLiteTvRelease assembleStandardCarRelease --stacktrace
+          # 只构建要发布的三个变体：TV(standard/hisense) + 车机(standard/car)
+          # v2.9.19：lite 渠道停止编译。它与海信包的池参数完全一致（8MB/6MB/1+2），
+          #   唯一区别只是 applicationId 后缀，多编一份等于多发一份 30MB 的重复包。
+          #   发布资产里的 -lite.apk 仍在，内容改为标准 v7a 的副本（见下方 2b 段）。
+          ./gradlew assembleStandardTvRelease assembleHisenseTvRelease assembleStandardCarRelease --stacktrace
 
       - name: Prepare TV / Car artifacts
         run: |
@@ -331,9 +334,12 @@ jobs:
           cp "$(pick hisenseTv hisense-tv armeabi-v7a)" "tv_dist/LunaTV-TV-${TAG}-hisense.apk"
           cp "tv_dist/LunaTV-TV-${TAG}-hisense.apk" "tv_dist/LunaTV-TV-hisense.apk"
 
-          # 2b. 低内存渠道（TV 形态，v2.9.17）—— 1.5~2GB / 32 位老机型专用
-          cp "$(pick liteTv lite-tv armeabi-v7a)" "tv_dist/LunaTV-TV-${TAG}-lite.apk"
-          cp "tv_dist/LunaTV-TV-${TAG}-lite.apk" "tv_dist/LunaTV-TV-lite.apk"
+          # 2b. 「lite」资产只保留名字，内容改为标准 v7a（v2.9.19 起不再编译 lite 渠道）
+          #   旧链接 / 旧脚本仍按 LunaTV-TV-lite.apk 取包，取到的就是标准 armv7a 电视包。
+          #   注意：标准包 applicationId 是 org.moontechlab.selenetv，与旧 .lite 包不同，
+          #   已装 .lite 的用户属于换包安装（不会覆盖升级，数据不迁移）。
+          cp "tv_dist/LunaTV-TV-${TAG}-armeabi-v7a.apk" "tv_dist/LunaTV-TV-${TAG}-lite.apk"
+          cp "tv_dist/LunaTV-TV-${TAG}-armeabi-v7a.apk" "tv_dist/LunaTV-TV-lite.apk"
 
           # 3. 车机包（触摸屏，独立 applicationId: org.moontechlab.selenetv.car，可与 TV 包共存）
           cp "$(pick standardCar standard-car arm64-v8a)"   "tv_dist/LunaTV-Car-${TAG}-arm64-v8a.apk"
@@ -526,7 +532,7 @@ jobs:
                 LunaTV-Mobile-*.ipa)   p="苹果 iOS" ;;
                 LunaTV-PC-*.zip)       p="Windows PC" ;;
                 LunaTV-TV-*-hisense.apk) p="TV · 海信渠道" ;;
-                LunaTV-TV-*-lite.apk)    p="TV · 低内存版" ;;
+                LunaTV-TV-*-lite.apk)    p="TV · 兼容包（同标准 v7a）" ;;
                 LunaTV-TV-*)           p="TV（遥控器）" ;;
                 LunaTV-Car-*)           p="车机（触摸屏）" ;;
                 # 构建目录带出来的原始名：同一份包，带 tag 的正式名已在表里时跳过，

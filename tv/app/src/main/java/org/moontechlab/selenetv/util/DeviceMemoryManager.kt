@@ -46,8 +46,9 @@ object DeviceMemoryManager {
      * 综合判断是否属于受限内存设备（海信/低内存渠道包、低内存 TV、32 位芯片或堆内存受限设备）
      */
     fun isConstrainedMemoryDevice(context: Context): Boolean {
-        // 0. ★ v2.9.17：渠道包优先。lite / hisense 两个包本身就是「低内存配置」的产物，
+        // 0. ★ v2.9.17：渠道包优先。海信包本身就是「低内存配置」的产物，
         //    直接认定为受限，不再往下跑运行时探测。
+        //    （v2.9.19 起 lite 渠道下线，这条只剩海信包会命中。）
         //    原因：下面的 4/5 条判据在部分定制 ROM 上并不可靠 —— 有些 32 位固件把
         //    SUPPORTED_ABIS 报成含 64 位字符串（系统是 32 位、ABI 列表却是 64），
         //    于是「非 64 位 → 受限」这条永远不命中；而 maxMemory 也可能因为厂商

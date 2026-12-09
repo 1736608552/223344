@@ -128,16 +128,17 @@ jobs:
         run: chmod +x tv/gradlew
 
       # 只编译 Kotlin，不打包 APK —— 比 assembleRelease 快得多，足以暴露语法/类型错误
-      # v2.9.17：三个 TV 渠道都编译 —— standard(SMALL_CACHE_POOL=false) 与
-      #   hisense/lite(true) 走的是不同分支，只编 standard 会漏掉收紧档的编译错误。
-      - name: Compile Kotlin (standard / hisense / lite TV variants)
+      # v2.9.17：两个 SMALL_CACHE_POOL 档位都编译 —— standard(false) 与 hisense(true)
+      #   走的是不同分支，只编 standard 会漏掉收紧档的编译错误。
+      # v2.9.19：lite 渠道已下线（与 hisense 配置完全相同，只差 applicationId），
+      #   编译矩阵回到两个渠道。
+      - name: Compile Kotlin (standard / hisense TV variants)
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:+UseG1GC"
         run: |
           cd tv
           ./gradlew :app:compileStandardTvReleaseKotlin \
             :app:compileHisenseTvReleaseKotlin \
-            :app:compileLiteTvReleaseKotlin \
             --stacktrace
 
       # v2.9.4：更新链路是纯逻辑，必须用单测把「已发布 tag 压过 pubspec」这条硬规则钉住。

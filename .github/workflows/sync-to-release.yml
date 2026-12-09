@@ -45,7 +45,8 @@ jobs:
             cp "LunaTV-TV-${TAG}-lite.apk" "LunaTV-TV-lite.apk"
           fi
 
-          # 重新生成全量 13 包的校验清单（v2.9.17 起多了 TV 低内存版 lite）
+          # 重新生成全量 13 包的校验清单
+          # （v2.9.19 起 lite 渠道不再编译，LunaTV-TV-lite.apk 是标准 v7a 的副本，资产数量不变）
           rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt

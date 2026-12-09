@@ -140,12 +140,13 @@ object FastStreamProxy {
         // 切片池档位由「渠道包」决定，不再按运行时设备特征判断：
         //   标准包（standard，含 armv7a / arm64 普通电视、盒子）→ 32MB 池 / 12MB 单片 / 预取 4+6
         //   海信包（hisense，applicationId 带 .hisense）      → 8MB 池 / 6MB 单片 / 预取 1+2
-        //   低内存包（lite，v2.9.17，applicationId 带 .lite）  → 8MB 池 / 6MB 单片 / 预取 1+2
-        // 这样低内存策略只作用于这两条特殊渠道，不会因为某台 32 位机器命中
+        // 这样低内存策略只作用于这条特殊渠道，不会因为某台 32 位机器命中
         // isConstrainedMemoryDevice 就把所有 v7 用户的缓存一起砍掉。
+        // （v2.9.19 起 lite 渠道下线，发布资产里的 -lite.apk 改成了标准 v7a 的副本，
+        //   所以线上不再存在「池参数相同、包名不同」的第二个包。）
         //
-        // 日志里打 packageName 而不是固定的 "hisense"/"standard"：lite 与 hisense
-        // 在池参数上完全相同，若按布尔值写死渠道名，lite 包会打成 "hisense"，
+        // 日志里打 packageName 而不是固定的 "hisense"/"standard"：一旦将来再出现
+        // 第三个收紧档渠道，按布尔值写死渠道名会把两个包打成一模一样的日志，
         // 现场排查时会误判成装错包。包名是唯一不会说谎的判据。
         if (context != null) {
             val constrained = org.moontechlab.selenetv.BuildConfig.SMALL_CACHE_POOL
