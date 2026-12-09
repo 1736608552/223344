@@ -131,6 +131,19 @@ jobs:
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
 
+      # v2.9.22：API 级别闸门（这是真出过事的）。
+      #   FastStreamProxy 用了 URLConnection#getContentLengthLong()，该方法是 API 24 才加的，
+      #   而 TV 包 minSdk=23 —— 小米电视 4（MiTV4-ANSM0 / 32 位 / SDK 23）和海信 VIDAA 老机型
+      #   一播三方源就崩：ART 解析 invokevirtual 失败抛 NoSuchMethodError，继承链是
+      #   LinkageError -> Error，代理层十几处 catch (_: Exception) 一个都抓不住，
+      #   异常冒到线程顶层，进程直接被打死（日志表现：启动约 6 秒后前台切回桌面）。
+      #   lint 的 NewApi 本可以发现它，但 CI 只跑 assemble + 单测，从来没跑过 lint。
+      #   先跑 --self-test 证明规则表本身没被改坏（正例必中、反例不中），再扫全仓。
+      - name: TV API level gate (minSdk=23, 禁止 API 24+ 调用)
+        run: |
+          python3 tool/tv_api_level_probe.py --self-test
+          python3 tool/tv_api_level_probe.py --verbose
+
       - name: Grant execute permission for gradlew
         run: chmod +x tv/gradlew
 

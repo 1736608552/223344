@@ -129,7 +129,7 @@ object FastStreamProxy {
             sc.init(null, trustAllCerts, SecureRandom())
             HttpsURLConnection.setDefaultSSLSocketFactory(sc.socketFactory)
             HttpsURLConnection.setDefaultHostnameVerifier { _, _ -> true }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
 
         System.setProperty("http.keepAlive", "true")
         System.setProperty("http.maxConnections", "16")
@@ -178,7 +178,7 @@ object FastStreamProxy {
                     // v2.9.0 P0: 播放请求走独立池，不跟预取抢线程
                     mClientExecutor.execute { handleClient(client) }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 if (mIsRunning) {
                     Log.w(TAG, "FastStreamProxy listener stopped: ${e.message}")
                 }
@@ -191,7 +191,7 @@ object FastStreamProxy {
         mIsRunning = false
         try {
             mServerSocket?.close()
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
         mServerSocket = null
         mCachePool.clear()
         mPlaylistSegments.clear()
@@ -208,7 +208,7 @@ object FastStreamProxy {
                 return try {
                     start() // 确保服务在活跃状态
                     "http://127.0.0.1:$PROXY_PORT/playlist.m3u8?url=" + URLEncoder.encode(rawUrl, "UTF-8")
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     rawUrl
                 }
             }
@@ -236,7 +236,7 @@ object FastStreamProxy {
                     else -> osStream.write("HTTP/1.1 404 Not Found\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
     }
 
     private fun handleM3u8Request(uri: Uri, os: OutputStream) {
@@ -316,7 +316,7 @@ object FastStreamProxy {
                             }
                             matcher.appendTail(sb)
                             l = sb.toString()
-                        } catch (_: Exception) {}
+                        } catch (_: Throwable) {}
                     }
                     rewritten.append(l).append("\n")
                 } else {
@@ -354,10 +354,10 @@ object FastStreamProxy {
             os.write(header.toByteArray(StandardCharsets.UTF_8))
             os.write(outBytes)
             os.flush()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             try {
                 sendRedirect(os, targetUrl)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
@@ -412,7 +412,7 @@ object FastStreamProxy {
                                 val dStr = ml.substring(8).split(",")[0].trim()
                                 duration += dStr.toFloat()
                                 segCount++
-                            } catch (_: Exception) {}
+                            } catch (_: Throwable) {}
                         } else if (!ml.startsWith("#")) {
                             val lowerUrl = ml.lowercase()
                             if (lowerUrl.contains("/ad/") || lowerUrl.contains("/adv/") || lowerUrl.contains("ad_") ||
@@ -468,10 +468,10 @@ object FastStreamProxy {
                 val groupUrl = URLDecoder.decode(group, "UTF-8")
                 triggerPreload(groupUrl, currentIdx + 1, mPreloadAhead)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             try {
                 sendRedirect(os, segmentUrl)
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
@@ -513,7 +513,17 @@ object FastStreamProxy {
                 }
 
                 if (code in 200..399) {
-                    val contentLength = conn.contentLengthLong
+                    // ★ v2.9.22 闪退根因修复：URLConnection#getContentLengthLong() 是 API 24 才加入的方法。
+                    //   本包 minSdk=23，小米电视 4（MiTV4-ANSM0 / xmen，32 位 / SDK 23）、海信 VIDAA 老机型
+                    //   都落在 23 上。ART 解析 `invokevirtual java/net/URLConnection.getContentLengthLong()J`
+                    //   时解析类里查不到该方法，直接抛 NoSuchMethodError。
+                    //   NoSuchMethodError 的继承链是 LinkageError -> Error，不是 Exception，
+                    //   本文件里十几处 catch(Exception) 全部抓不住，异常会一路冒到线程顶层，
+                    //   CrashRecorder 记一笔后进程被打死 —— 表现就是「播三方源、代理刚开始拉切片时闪退」。
+                    //   v2.8.26 引入，v2.8.26 ~ v2.9.21 的 TV 包在 API 23 设备上都会中。
+                    //   改用 API 1 的 getHeaderField 手工解析，与 getContentLengthLong 语义一致（未知返回 -1）。
+                    val contentLength = conn.getHeaderField("Content-Length")
+                        ?.trim()?.toLongOrNull() ?: -1L
                     val remoteContentType = conn.contentType
                     val contentType = if (!remoteContentType.isNullOrEmpty() && !remoteContentType.contains("text/html")) {
                         remoteContentType
@@ -575,12 +585,18 @@ object FastStreamProxy {
                     return true
                 }
                 return false
-            } catch (_: Exception) {
+            } catch (t: Throwable) {
+                // ★ v2.9.22: 这里必须抓 Throwable。代理是「永不黑屏」的兜底层，
+                //   任何 LinkageError（NoSuchMethodError / NoClassDefFoundError）、
+                //   OOM 都不该把播放进程带走 —— 抓不住就 return false，由上层降级 302 直连。
+                if (t !is Exception) {
+                    Log.w(TAG, "segment 非异常级错误，降级 302 直连: ${t.javaClass.simpleName} ${t.message}")
+                }
                 return false
             } finally {
                 try {
                     conn?.disconnect()
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             }
         }
         return false
@@ -627,7 +643,7 @@ object FastStreamProxy {
                     if (data != null && data.isNotEmpty()) {
                         mCachePool.put(segUrl, data)
                     }
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
             }
         }
     }
@@ -635,7 +651,7 @@ object FastStreamProxy {
     private fun resolveUrl(baseUrl: String, relativeUrl: String): String {
         return try {
             URL(URL(baseUrl), relativeUrl).toString()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             if (relativeUrl.startsWith("http://") || relativeUrl.startsWith("https://")) {
                 relativeUrl
             } else if (relativeUrl.startsWith("/")) {
@@ -695,7 +711,7 @@ object FastStreamProxy {
                     }
                 }
                 return null
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 return null
             }
         }

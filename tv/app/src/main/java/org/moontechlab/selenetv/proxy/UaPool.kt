@@ -119,7 +119,10 @@ object UaPool {
         val h = host.lowercase()
         val id = idOf(ua) ?: return
         val key = "$h|$id"
-        fails.merge(key, 1) { a, b -> a + b }
+        // v2.9.22: ConcurrentHashMap#merge 是 Java 8 / API 24 才有的方法，
+        //   在 minSdk=23 的设备上会抛 NoSuchMethodError（Error 而非 Exception，抓不住）。
+        //   这里用最朴素的读改写替代；失败计数不需要严格原子性。
+        fails[key] = (fails[key] ?: 0) + 1
         if ((fails[key] ?: 0) < PROMOTE_AFTER) return
         fails.remove(key)
         val idx = whitelist.indexOfFirst { it.id == id }

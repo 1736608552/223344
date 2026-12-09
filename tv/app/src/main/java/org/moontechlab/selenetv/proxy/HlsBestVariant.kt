@@ -102,7 +102,8 @@ object HlsBestVariant {
 
     private fun absolutize(baseUrl: String, reference: String): String = try {
         URL(URL(baseUrl), reference).toString()
-    } catch (e: Exception) {
+    } catch (_: Throwable) {
+        // v2.9.22: 与 FastStreamProxy 同口径 —— 代理链路上任何 Throwable 都不能往上冒。
         reference
     }
 }
