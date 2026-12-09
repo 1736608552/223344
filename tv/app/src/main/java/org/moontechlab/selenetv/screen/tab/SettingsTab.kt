@@ -114,7 +114,9 @@ fun SettingsTab(
     var playerType by remember { mutableStateOf("") }
     var decodeMode by remember { mutableStateOf("") }
     var searchOrigin by remember { mutableStateOf("") }
-    val mpvSupported = android.os.Build.VERSION.SDK_INT >= org.moontechlab.selenetv.screen.player.MPV_MIN_SDK
+    // v2.9.18：libmpv 32 位库要求 API 24（依赖 bionic fseeko64），只判 SDK_INT>=21
+    // 会让 API 23 的老机型在设置里看到「MPV 可选」、选了却每次起播都报加载失败。
+    val mpvSupported = org.moontechlab.selenetv.screen.player.isMpvAvailable()
 
     // IP 选择相关状态
     var showIpSelectDialog by remember { mutableStateOf(false) }

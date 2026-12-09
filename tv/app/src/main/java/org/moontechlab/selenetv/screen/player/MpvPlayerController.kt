@@ -34,10 +34,15 @@ class MpvPlayerController(
     // libmpv.so 失败时（地址空间碎片 / so 缺失），`create` 返回 null，`!!` 只会
     // 抛一句没有上下文的 NPE，日志里根本看不出是 ABI 问题。
     // 这里改成带 ABI/SDK 的明确异常：PlayerFactory 捕获后回退 ExoPlayer 并落盘。
+    //
+    // v2.9.18 补充：32 位库的硬下限是 **API 24**（libmpv.so 依赖 bionic fseeko64，
+    // bionic 直到 Android 7.0 才导出）。旧机型不会再走到这里 —— PlayerFactory 已按
+    // isMpvAvailable() 提前判掉，这里只是兜住 64 位上极端的 dlopen 失败。
     private val mpv: MPVLib = requireNotNull(MPVLib.create(context)) {
         "libmpv 初始化失败（MPVLib.create 返回 null）: ABI=" +
             android.os.Build.SUPPORTED_ABIS.joinToString(",") +
-            ", sdk=${android.os.Build.VERSION.SDK_INT}"
+            ", sdk=${android.os.Build.VERSION.SDK_INT}" +
+            ", 最低要求=" + (if (isProcess64Bit()) MPV_MIN_SDK_64 else MPV_MIN_SDK_32)
     }
 
     private val main = Handler(Looper.getMainLooper())

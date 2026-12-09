@@ -120,7 +120,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     var currentDecodeModeState by remember { mutableStateOf(org.moontechlab.selenetv.service.AppDataService.getDecodeModeSync()) }
     var forceMpvSoftForOddStream by remember { mutableStateOf(false) }
     val useMpvSoftEngine = (currentDecodeModeState == org.moontechlab.selenetv.service.AppDataService.DecodeMode.SOFTWARE || forceMpvSoftForOddStream) &&
-        android.os.Build.VERSION.SDK_INT >= MPV_MIN_SDK
+        isMpvAvailable()
     // 软解或奇数分辨率流真实重建为 libmpv 纯 FFmpeg CPU 软解内核（彻底绕开 MediaCodec + Gralloc Surface stride 花屏）
     val controller: VideoPlayer = remember(useMpvSoftEngine, currentDecodeModeState) {
         PlayerFactory.create(context, preferMpv = useMpvSoftEngine, isShortDrama = isShortDrama)
@@ -484,7 +484,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                         currentQualityLabel = streamInfo.quality
                         // 命中奇数非8对齐分辨率流（如 1924x1080）且当前仍在 ExoPlayer 硬解引擎上：
                         // 携带已解析的 streamInfo 零重复取流切换至 libmpv 纯软解引擎，彻底根除花屏！
-                        if (streamInfo.needsSoftwareDecode && !useMpvSoftEngine && android.os.Build.VERSION.SDK_INT >= MPV_MIN_SDK) {
+                        if (streamInfo.needsSoftwareDecode && !useMpvSoftEngine && isMpvAvailable()) {
                             android.util.Log.w("PlayerScreen", "短剧第 ${index + 1} 集命中奇数分辨率流，免重复取流自动切换 libmpv 软解引擎")
                             pendingPreResolvedStream = Triple(index, safeStartMs, streamInfo)
                             forceMpvSoftForOddStream = true
@@ -602,7 +602,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         //   做法与「解码模式按钮」「onNeedMpvSoftwareFallback」保持一致：置引擎标记 + 记录续播位置，
         //   重组后由 LaunchedEffect(controller) 消费 pendingReloadAfterEngineSwitch 重载；
         //   playEpisode 按 preferredQualityPx 重新取档，所以位置与档位都能续上。
-        if (opt.needsSoft && !useMpvSoftEngine && android.os.Build.VERSION.SDK_INT >= MPV_MIN_SDK) {
+        if (opt.needsSoft && !useMpvSoftEngine && isMpvAvailable()) {
             pendingReloadAfterEngineSwitch = currentEpisode to resumeMs
             forceMpvSoftForOddStream = true
             currentQualityLabel = opt.label
@@ -866,7 +866,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         }
         val exoCtl = controller as? PlayerController
         exoCtl?.onNeedMpvSoftwareFallback = {
-            if (!useMpvSoftEngine && android.os.Build.VERSION.SDK_INT >= MPV_MIN_SDK) {
+            if (!useMpvSoftEngine && isMpvAvailable()) {
                 val resumeAt = controller.positionMs.coerceAtLeast(0L)
                 pendingReloadAfterEngineSwitch = currentEpisode to resumeAt
                 forceMpvSoftForOddStream = true
