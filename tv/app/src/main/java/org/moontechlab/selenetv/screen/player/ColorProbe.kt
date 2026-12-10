@@ -47,7 +47,7 @@ object ColorProbe {
         override fun onVideoInputFormatChanged(
             eventTime: AnalyticsListener.EventTime,
             format: Format,
-            decoderReuseEvaluation: DecoderReuseEvaluation,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
         ) {
             emit(format, "input")
         }
