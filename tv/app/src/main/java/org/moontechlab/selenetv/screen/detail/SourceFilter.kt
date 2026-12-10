@@ -100,21 +100,46 @@ object SourceFilter {
         // 双方都带豆瓣 ID：ID 就是身份，不必再看标题与年份（采集站命名差异不该影响判断）。
         if (anchor != null && resultDoubanId != null) return resultDoubanId == anchor
         if (!yearsCompatible(result.year, year)) return false
-        val a = normalizeTitleForMatch(result.title)
-        val b = normalizeTitleForMatch(title)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (titlesMatch(result.title, title)) return true
+        return titlesLookSame(result.title, title)
+    }
 
-        val shorter = if (a.length <= b.length) a else b
-        val longer = if (a.length <= b.length) b else a
+    /**
+     * 纯标题的「同一部片」判据：不含年份、不含 doubanId，只回答「这两个片名是不是同一部」。
+     *
+     * [matchesHistory] 的标题部分统一走本函数；v2.9.29 起**锚点自证**（用入口 source+id
+     * 直取返回的 `vod_name` 反验入口标题）也用它 —— 两处必须是同一口径，否则「源列表拦住、
+     * 锚点放行」会在末端叠出一张错海报。
+     *
+     * 分级（与 [matchesHistory] 完全一致）：
+     *  1. 归一化后严格相等（含「第一季」等价）；
+     *  2. 互相包含且短方长度 >= 3、长度比 >= 0.6；
+     *  3. 分隔符切段后一方是另一方的子集且共同段 >= 2。
+     *
+     * 刻意的**反例**（全部返回 false）：
+     *  - `九门` vs `老九门`：短方 2 字，不做包含匹配；
+     *  - `九门` vs `九门2026`：短方 2 字，且分段无交集（`九门2026` 不切段）；
+     *  - `提欧奥特曼` vs `ONE DAY 平安夜的风波`：无交集；
+     *  - `龙餐馆` vs `欢迎光临龙餐馆`：长度比 0.43 < 0.6。
+     *
+     * 正例（返回 true）：
+     *  - `盗墓笔记之怒海潜沙&秦岭神树` vs `怒海潜沙&秦岭神树`：分段子集、共同段 2。
+     */
+    fun titlesLookSame(a: String, b: String): Boolean {
+        val na = normalizeTitleForMatch(a)
+        val nb = normalizeTitleForMatch(b)
+        if (na.isEmpty() || nb.isEmpty()) return false
+        if (titlesMatch(a, b)) return true
+
+        val shorter = if (na.length <= nb.length) na else nb
+        val longer = if (na.length <= nb.length) nb else na
         // 2 字标题不做包含匹配：没有省略前后缀的空间，只会串片（九门 / 老九门）。
         if (shorter.length >= 3 &&
             longer.contains(shorter) &&
             shorter.length * 10 >= longer.length * 6
         ) return true
 
-        val segsA = splitTitleSegments(a)
-        val segsB = splitTitleSegments(b)
+        val segsA = splitTitleSegments(na)
+        val segsB = splitTitleSegments(nb)
         val common = segsA.intersect(segsB).size
         val subset = segsA.containsAll(segsB) || segsB.containsAll(segsA)
         return subset && common >= 2

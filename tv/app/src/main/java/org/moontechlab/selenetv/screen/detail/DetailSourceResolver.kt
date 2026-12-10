@@ -2,7 +2,6 @@ package org.moontechlab.selenetv.screen.detail
 
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.aggregateSearchResults
-import org.moontechlab.selenetv.model.titlesMatch
 
 /**
  * 详情页源列表的纯逻辑辅助。
@@ -62,13 +61,17 @@ object DetailSourceResolver {
     ): List<SearchResult> {
         val entryKey = "$source+$id"
         return results.filter { r ->
-            // source+id 本身就是身份，年份不参与否决。
-            //   （与 DetailScreen 展示源派生的「sourceKey(it) == entryKey || matchesHistory(...)」
-            //   同一口径：入口那条源无论标题年份如何都必须保留。）
+            // 片名必须能自证是同一部 —— source+id 也不例外（v2.9.29）。
+            //   采集站的 id 会复用/漂移：「ukuapi88/69775」直取回来的是「ONE DAY 平安夜的风波」，
+            //   而入口是「提欧奥特曼」。这种条目带着**错片的 doubanId**，
+            //   旧逻辑靠 `sourceKey == entryKey` 无条件放行，一旦它靠单票 fallback 当选，
+            //   hero 就会挂上别的片（5B 自证再把它丢掉 → 从「有正确海报」退化成「没有海报」）。
+            //   判据与展示源派生、锚点自证共用 SourceFilter.titlesLookSame。
+            val looksLikeEntry = SourceFilter.titlesLookSame(r.title, title) ||
+                (searchTitle.isNotBlank() && SourceFilter.titlesLookSame(r.title, searchTitle))
+            if (!looksLikeEntry) return@filter false
+            // 片名已自证，source+id 命中时年份不参与否决：记录里的年份可能有历史偏差。
             if (sourceKey(r) == entryKey) return@filter true
-            val sameTitle = titlesMatch(r.title, title) ||
-                (searchTitle.isNotBlank() && titlesMatch(r.title, searchTitle))
-            if (!sameTitle) return@filter false
             // 靠标题推断同一部时才用年份加固；口径复用源列表（空 / "未知" / "unknown" 不否决）
             SourceFilter.yearsCompatible(r.year, year)
         }

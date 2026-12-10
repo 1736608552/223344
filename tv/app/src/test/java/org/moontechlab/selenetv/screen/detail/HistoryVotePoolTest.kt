@@ -65,11 +65,33 @@ class HistoryVotePoolTest {
     )
 
     @Test
-    fun `入口 source+id 命中的源无条件入池，标题不同也保留`() {
-        val entry = r("srcA", "100", "完全不同的站方命名", year = "1999", doubanId = 111)
+    fun `入口 source+id 命中且片名可自证时无条件入池，年份不否决`() {
+        // source+id 就是身份，年份可能有历史偏差 → 不参与否决；但片名要能自证同一部。
+        val entry = r("srcA", "100", "九门", year = "1999", doubanId = 111)
         val got = pool(listOf(entry), year = "2024")
         assertEquals(1, got.size)
         assertEquals("srcA+100", sourceKey(got[0]))
+    }
+
+    @Test
+    fun `入口 source+id 命中但片名不符时不得入池（v2.9.29）`() {
+        // 现场日志（v2.9.28 装包，2026-12-10 13:29）：
+        //   入口「提欧奥特曼」 → ukuapi88/69775 → 直取返回「ONE DAY 平安夜的风波」
+        // 这条 source+id 带着**错片的 doubanId**（36455035），旧逻辑无条件入池，
+        // 单票 fallback 会让它当选 hero → 5B 自证失败 → hero 全丢。
+        // 正确做法是：片名对不上就整条丢掉，改走标题匹配。
+        val wrong = r("srcA", "100", "ONE DAY 平安夜的风波", year = "2024", doubanId = 36455035)
+        assertTrue(
+            pool(listOf(wrong), title = "提欧奥特曼", searchTitle = "提欧奥特曼").isEmpty(),
+        )
+    }
+
+    @Test
+    fun `近名带后缀的片也不得靠 source+id 混进投票池 —— 九门 与 九门2026`() {
+        // v2.9.28 的漏点：source+id 短路 + 裸 contains，会把「九门2026」当成「九门」。
+        //   若这条恰好是记录里的 source+id，错 doubanId 直接进池并单票当选。
+        val suffix = r("srcA", "100", "九门2026", year = "2024", doubanId = 8888)
+        assertTrue(pool(listOf(suffix), title = "九门", searchTitle = "九门").isEmpty())
     }
 
     @Test

@@ -185,6 +185,7 @@ jobs:
             --tests "org.moontechlab.selenetv.proxy.HlsMasterDetectTest" \
             --tests "org.moontechlab.selenetv.screen.detail.SourceFilterHistoryMatchTest" \
             --tests "org.moontechlab.selenetv.screen.detail.HistoryVotePoolTest" \
+            --tests "org.moontechlab.selenetv.screen.detail.AnchorSelfProofTest" \
             --tests "org.moontechlab.selenetv.util.PlayRecordMergeTest" \
             --tests "org.moontechlab.selenetv.screen.player.PlayerFactoryAbiTest" \
             --stacktrace
@@ -192,7 +193,7 @@ jobs:
           # 断言没跑 == 没有断言。绿灯只证明 Gradle 没报错，不证明用例执行过。
           REPORT=app/build/test-results/testStandardTvDebugUnitTest
           fail=0
-          for spec in "HlsMasterDetectTest:5" "SourceFilterHistoryMatchTest:11" "HistoryVotePoolTest:11" "PlayRecordMergeTest:8" "PlayerFactoryAbiTest:5"; do
+          for spec in "HlsMasterDetectTest:5" "SourceFilterHistoryMatchTest:11" "HistoryVotePoolTest:13" "AnchorSelfProofTest:10" "PlayRecordMergeTest:8" "PlayerFactoryAbiTest:5"; do
             NAME="${spec%%:*}"
             WANT="${spec##*:}"
             XML=$(find "$REPORT" -name "*${NAME}.xml" -print -quit 2>/dev/null || true)
