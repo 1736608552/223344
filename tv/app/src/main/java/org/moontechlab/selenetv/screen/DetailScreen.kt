@@ -50,6 +50,7 @@ import kotlinx.coroutines.withContext
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
+import org.moontechlab.selenetv.model.normalizeTitleForMatch
 import org.moontechlab.selenetv.model.titlesMatch
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
@@ -139,6 +140,15 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         is DetailEntry.History ->
             SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
         is DetailEntry.SearchAggregate -> false
+    }
+
+    // 两个片名是否有交集（用于「锚点自证」，见 5B）。任一边为空时不判，避免误杀。
+    fun titleOverlaps(a: String?, b: String?): Boolean {
+        if (a.isNullOrBlank() || b.isNullOrBlank()) return true
+        if (titlesMatch(a, b)) return true
+        val na = normalizeTitleForMatch(a)
+        val nb = normalizeTitleForMatch(b)
+        return na.isNotEmpty() && nb.isNotEmpty() && (na.contains(nb) || nb.contains(na))
     }
 
     // 1) 源获取：SearchAggregate 直接快照；其余启动搜索累积
@@ -448,6 +458,24 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         ensureActive()
         when (resp) {
             is ApiResponse.Success -> {
+                // 锚点自证：anchorDoubanId 取自采集站 vod_douban_id，个别源会**误填**
+                //   （历史事故：把「扫黑风暴」错配给「龙餐馆」）。若豆瓣返回的片名与入口标题
+                //   毫无交集，说明这个 ID 不是这部片 —— 宁可不显示 hero 剧照，也不能把别的片的
+                //   海报/简介挂上来（用户看到的现象就是「打开后变成别的影片」）。
+                if (entry is DetailEntry.History &&
+                    anchorDoubanId != null &&
+                    id == anchorDoubanId &&
+                    !titleOverlaps(resp.data.title, entry.title) &&
+                    !titleOverlaps(resp.data.originalTitle, entry.title)
+                ) {
+                    Log.w(
+                        "DetailAnchor",
+                        "锚点 doubanId=$id 与入口标题「${entry.title}」不符" +
+                            "（豆瓣：${resp.data.title}），已丢弃 hero，仅展示源信息",
+                    )
+                    state = state.copy(details = null, detailsLoading = false)
+                    return@LaunchedEffect
+                }
                 val q = tmdbQueryTitle(resp.data.originalTitle, resp.data.title)
                 if (q != null) {
                     // 加载页背后解析 TMDB 剧照（成功/失败/超时/未配 key 都接受），与豆瓣详情同帧落定
