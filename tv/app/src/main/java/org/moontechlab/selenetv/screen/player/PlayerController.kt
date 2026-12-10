@@ -43,6 +43,18 @@ class PlayerController(
     private val forceSoftwareDecode = java.util.concurrent.atomic.AtomicBoolean(decodeMode == AppDataService.DecodeMode.SOFTWARE)
 
     /**
+     * v2.9.26：强制视频输出为「有限量化范围」（16–235）。
+     *
+     * 现象：系统菜单 / 设置页 / 封面图全部正常，**只有播放画面整体偏黑**，换片换盒子都一样。
+     * 原因：三方源普遍不写 colr box / VIDEO-RANGE，解码器 configure 时拿不到 KEY_COLOR_RANGE，
+     *   按晶晨平台默认的「全范围 0–255」输出；电视 VPP 却按「有限范围 16–235」解读，
+     *   0–16 的暗部被当越界值裁掉 → 黑位丢失、暗部糊死。
+     * 修法：RangeForcedVideoRenderer 在 getMediaFormat 里显式写死 LIMITED。
+     * HDR 片源不受影响（见渲染器内 isHdr 判断）。
+     */
+    private val forceLimitedRange = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    /**
      * v2.7.83: 「所有源默认最高分辨率播放」
      *
      * ExoPlayer 默认是自适应 ABR（DefaultTrackSelector 默认参数）：起播先选低码率，
@@ -104,10 +116,21 @@ class PlayerController(
                 allowedVideoJoiningTimeMs: Long,
                 out: ArrayList<androidx.media3.exoplayer.Renderer>,
             ) {
-                super.buildVideoRenderers(
-                    ctx, extensionRendererMode, dynamicSelector,
-                    enableDecoderFallback, eventHandler, eventListener,
-                    allowedVideoJoiningTimeMs, out,
+                // v2.9.26：不再走 super 的默认视频 renderer，换成带量化范围强制能力的子类。
+                //   只替换视频这一路；音频/字幕 renderer 由 buildRenderers 的其他分支自己填，
+                //   本方法只负责 video，out 进来时是空表。
+                //   选择器仍用 dynamicSelector —— 软件解码优先的分支必须保留（见 forceSoftwareDecode）。
+                //   maxDroppedFramesToNotify 传 0：与 ExoPlayer 默认一致，不额外刷掉帧日志。
+                out.add(
+                    RangeForcedVideoRenderer(
+                        ctx,
+                        dynamicSelector,
+                        allowedVideoJoiningTimeMs,
+                        enableDecoderFallback,
+                        eventHandler,
+                        eventListener,
+                        0,
+                    ) { forceLimitedRange.get() }
                 )
             }
         })

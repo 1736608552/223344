@@ -15,7 +15,14 @@ object DanmakuRenderer {
     private val emojiRect = RectF()
 
     fun draw(canvas: Canvas, paint: Paint, engine: DanmakuEngine) {
-        canvas.drawColor(0, PorterDuff.Mode.CLEAR)  // 整屏透明清空
+        // 整屏透明清空。用 SRC 而不是 CLEAR：
+        //   CLEAR 在部分老驱动（Mali-450 / Amlogic T962 一类电视 SoC）上走的是
+        //   glBlendFunc(ZERO, ZERO)，若 EGL 配置的 color buffer 不带 alpha 通道，
+        //   结果不是「透明」而是「不透明黑」——这一层是全屏 TextureView，一旦变黑
+        //   就是整幅视频被压掉一层黑，表现为「所有片子都偏黑」。
+        //   SRC 是 glBlendFunc(ONE, ZERO)，源色（0,0,0,0）直接替换目标像素，
+        //   各驱动表现一致，语义与 CLEAR 等价。
+        canvas.drawColor(0, PorterDuff.Mode.SRC)
         val cfg = engine.config
         if (!cfg.visible) return
         paint.textSize = cfg.textSizePx
