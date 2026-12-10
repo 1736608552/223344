@@ -2,6 +2,7 @@ package org.moontechlab.selenetv.screen.detail
 
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.aggregateSearchResults
+import org.moontechlab.selenetv.model.titlesMatch
 
 /**
  * 详情页源列表的纯逻辑辅助。
@@ -23,7 +24,57 @@ object DetailSourceResolver {
     }
 
     /**
+     * 历史 / 收藏入口的**投票池**：只保留「可证明是同一部片」的搜索结果。
+     *
+     * 为什么需要它（v2.9.28 现场：历史里点《九门》打开变成别的影片）
+     * ------------------------------------------------------------------
+     * [tier2DoubanId] 选的是「票数最高的 doubanId」，它要求输入**必须是同一部片的源集合**。
+     * 历史入口的 rawResults 却是「标题搜索返回的全集」（几十个站的结果），混进同名片/近名片是常态。
+     *
+     * 上游 v1.4.6 靠两道闸门挡住误判：
+     *   ① `filter { it.value >= 2 }` —— 硬门槛，没有单票 fallback；
+     *   ② 展示源收敛到 `historyGroupSources` 聚合组。
+     * v2.8.16（8e8d272）为修「历史页转圈」同时做了两件事：加 `delay(2500)` 超时兜底、
+     * 给 tier2 加「无 >=2 票时退回单票最高」的 fallback。前者已独立解决转圈，后者多余且有害 ——
+     * 门槛被拆掉后，池子里只要**任意一条**来自别的片的结果带了 doubanId，它就能当选 hero。
+     *
+     * 判据与源列表刻意不同层
+     * ------------------------------------------------------------------
+     *   源列表（[SourceFilter.matchesHistory]）要「宽」：宁可多列几个源让用户自己挑，不能漏源；
+     *   身份投票（本函数）要「严」：宁可不投票、不显示豆瓣 hero，也不能投出别的片。
+     * 故这里只认两条硬证据：
+     *   1. `source+id` 完全命中 —— 播放记录里存的就是「哪个源的第几号片」；
+     *   2. 标题严格等价（[titlesMatch]，已抹平「第一季」）—— 不做包含、不做分词，
+     *      「九门」与「老九门」在这里**不等价**（包含匹配是源的筛选用法，不能用来定身份）。
+     * 年份只在双方都非空时作否决项：采集站年份经常缺，缺不等于不同。
+     *
+     * @param results 标题搜索返回的全部结果
+     * @param searchTitle 记录里存的搜索关键词（可能与展示标题不同）
+     */
+    fun historyVotePool(
+        results: List<SearchResult>,
+        source: String,
+        id: String,
+        title: String,
+        searchTitle: String,
+        year: String,
+    ): List<SearchResult> {
+        val entryKey = "$source+$id"
+        return results.filter { r ->
+            val sameItem = sourceKey(r) == entryKey
+            val sameTitle = titlesMatch(r.title, title) ||
+                (searchTitle.isNotBlank() && titlesMatch(r.title, searchTitle))
+            if (!sameItem && !sameTitle) return@filter false
+            // 年份否决复用源列表的同一口径（空 / "未知" / "unknown" 一律视为不否决）
+            SourceFilter.yearsCompatible(r.year, year)
+        }
+    }
+
+    /**
      * 已展示源中出现次数最多的 doubanId（字符串），优先选 >= 2 次一致的，若无则回退单次有效值。无则 null。
+     *
+     * 注意：单票 fallback 只对**已收敛的池**（[historyVotePool]）安全。直接把标题搜索全集
+     * 丢进来会让异质片的单票 doubanId 当选，见 [historyVotePool] 的注释。
      */
     fun tier2DoubanId(sources: List<SearchResult>): String? {
         val counts = sources.mapNotNull { it.doubanId?.takeIf { id -> id > 0 } }

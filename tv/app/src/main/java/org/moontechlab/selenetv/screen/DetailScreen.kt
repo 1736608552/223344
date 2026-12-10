@@ -425,7 +425,26 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             }
             return@LaunchedEffect
         }
-        val tier2 = DetailSourceResolver.tier2DoubanId(rawResults)
+        // v2.9.28：History 入口的投票池必须先收敛到「可证明是同一部片」的子集。
+        //   rawResults 是标题搜索返回的全集（几十个站），混进同名片/近名片是常态；
+        //   v2.8.16 给 tier2 加了单票 fallback 之后，全集里任意一条异质片带的 doubanId
+        //   都能当选 hero —— 用户看到的就是「历史里点《九门》打开变成别的影片」，
+        //   而「剧集」（SearchAggregate 快照，池子天然同组）里点开是对的。
+        //   收敛规则见 DetailSourceResolver.historyVotePool 的注释。
+        val historyEntry = entry as? DetailEntry.History
+        val votePool: List<SearchResult> = if (historyEntry != null) {
+            DetailSourceResolver.historyVotePool(
+                results = rawResults,
+                source = historyEntry.source,
+                id = historyEntry.id,
+                title = historyEntry.title,
+                searchTitle = historyEntry.searchTitle,
+                year = historyEntry.year,
+            )
+        } else {
+            rawResults
+        }
+        val tier2 = DetailSourceResolver.tier2DoubanId(votePool)
         if (tier2 != null && tier2Target == null) {
             tier2Target = tier2
         }
@@ -462,16 +481,19 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                 //   （历史事故：把「扫黑风暴」错配给「龙餐馆」）。若豆瓣返回的片名与入口标题
                 //   毫无交集，说明这个 ID 不是这部片 —— 宁可不显示 hero 剧照，也不能把别的片的
                 //   海报/简介挂上来（用户看到的现象就是「打开后变成别的影片」）。
+                // 自证对所有 History 入口生效（v2.9.28 起不限于锚点）：
+                //   tier2Target 有两条来路 —— 锚点（source+id 直取）与投票（收敛池）。
+                //   两条都可能拿到别的片的 doubanId：锚点是采集站误填，投票是同名片票数更高。
+                //   在末端只拦一次即可覆盖全部来源，判据是「豆瓣片名与入口标题毫无交集」。
+                //   （历史事故：把「扫黑风暴」错配给「龙餐馆」；本次：点《九门》变成别的影片。）
                 if (entry is DetailEntry.History &&
-                    anchorDoubanId != null &&
-                    id == anchorDoubanId &&
                     !titleOverlaps(resp.data.title, entry.title) &&
                     !titleOverlaps(resp.data.originalTitle, entry.title)
                 ) {
                     Log.w(
                         "DetailAnchor",
-                        "锚点 doubanId=$id 与入口标题「${entry.title}」不符" +
-                            "（豆瓣：${resp.data.title}），已丢弃 hero，仅展示源信息",
+                        "doubanId=$id（来源：${if (id == anchorDoubanId) "锚点" else "投票"}）" +
+                            "与入口标题「${entry.title}」不符（豆瓣：${resp.data.title}），已丢弃 hero，仅展示源信息",
                     )
                     state = state.copy(details = null, detailsLoading = false)
                     return@LaunchedEffect

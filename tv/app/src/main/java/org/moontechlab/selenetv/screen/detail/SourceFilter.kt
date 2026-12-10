@@ -11,7 +11,7 @@ import org.moontechlab.selenetv.model.titlesMatch
  * 3. 明确不匹配：result 带 doubanId 但与 route 不等 → 拒绝
  */
 object SourceFilter {
-    private fun yearsCompatible(yA: String, yB: String): Boolean {
+    fun yearsCompatible(yA: String, yB: String): Boolean {
         val a = yA.trim()
         val b = yB.trim()
         if (a.isEmpty() || a.equals("unknown", ignoreCase = true) || a == "未知") return true
