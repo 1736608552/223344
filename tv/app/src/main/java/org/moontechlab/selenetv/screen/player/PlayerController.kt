@@ -200,6 +200,9 @@ class PlayerController(
             mainHandler.removeCallbacks(bufferingWatchdogRunnable)
             error = null
             HongguoDiagnostic.log("INFO", "player", "FIRST_FRAME", "首帧画面渲染成功 (起播正常)")
+            // 解码器 configure 完成后，MediaFormat 的 KEY_COLOR_RANGE 会被合并进 videoFormat；
+            //   此时再读一次，拿到的才是最终色彩标记（input 那次可能只有容器声明的部分）。
+            ColorProbe.emit(exo.videoFormat, "first_frame")
             HongguoDiagnostic.updateReport(
                 stage = "player",
                 code = "PLAYING",
@@ -288,7 +291,12 @@ class PlayerController(
         }
     }
 
-    init { exo.addListener(listener) }
+    init {
+        exo.addListener(listener)
+        // v2.9.25：色彩标记探针。Media3 与 Amlogic 的 OMX 组件都不会输出 colorInfo，
+        //   偏黑要判「范围错配 vs 设备侧」只能自己打一行，见 ColorProbe 注释。
+        exo.addAnalyticsListener(ColorProbe.analyticsListener())
+    }
 
     @MainThread
     override fun loadRemoteVideo(remote: Any, startMs: Long, playWhenReady: Boolean) {
