@@ -50,6 +50,7 @@ import kotlinx.coroutines.withContext
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
+import org.moontechlab.selenetv.model.titlesMatch
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
 import org.moontechlab.selenetv.screen.detail.DetailSourceResolver
@@ -110,6 +111,12 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     // tier2 命中的 doubanId（>=2 相同）；一旦确定即稳定，供独立 effect 拉取豆瓣详情，
     // 避免把网络请求放在随 state.sources 变化而被取消的 effect 里（LeftCompositionCancellation）。
     var tier2Target by remember(entry) { mutableStateOf<String?>(null) }
+    // History/收藏入口的「身份锚点」：用入口自带的 source+id 直取详情，把返回的
+    // vod_douban_id 记下来。它比「标题宽松匹配 + 多数表决」可靠得多 ——
+    // 后者一旦本次搜索结果里同名/近名影片的源更多，hero 与源列表都会被换成别的片
+    // （用户反馈：历史里点《九门》打开变成别的影片，从剧集里打开却是对的）。
+    // 直取通常 1~2s 内返回，早于标题搜索结束，所以多数情况下锚点在结算前就已就位。
+    var anchorDoubanId by remember(entry) { mutableStateOf<String?>(null) }
     // Douban 入口拿到豆瓣详情、且有 original_title 后，待解析 TMDB 剧照的查询（仅 Douban 入口及其重试用）。
     // 设置后保持加载页直到下方 5C 结算，避免新布局在内容露出后才弹入造成跳变。
     // 注意：tier2/SearchAggregate 路径不走这里——它在 5B 内联解析 TMDB 并原子落定，
@@ -128,7 +135,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
         // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
         //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
-        is DetailEntry.History -> SourceFilter.matchesHistory(result, entry.title, entry.year)
+        //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
+        is DetailEntry.History ->
+            SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
         is DetailEntry.SearchAggregate -> false
     }
 
@@ -229,6 +238,20 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                             historyEntry.source,
                             historyEntry.id,
                         )
+                        if (localDetail != null) {
+                            // 无论剧集是否为空，先落锚点：vod_douban_id 是这部片在豆瓣的身份证，
+                            //   后面 accept/展示/tier2 全部以它为准（见 anchorDoubanId 注释）。
+                            localDetail.doubanId?.toString()
+                                ?.takeIf { it.isNotBlank() && it != "0" }
+                                ?.let { id ->
+                                    anchorDoubanId = id
+                                    Log.d(
+                                        "DetailAnchor",
+                                        "历史入口锚定 doubanId=$id（source=${historyEntry.source} " +
+                                            "id=${historyEntry.id} vod=${localDetail.title}）",
+                                    )
+                                }
+                        }
                         if (localDetail != null && localDetail.episodes.isNotEmpty()) {
                             // 只补 source+id 这一条：id 是强标识，不做标题校验
                             rawResults = SearchService.deduplicateResults(rawResults + localDetail)
@@ -284,6 +307,10 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                                 ) {
                                     val detail = DownstreamService.getDetailBySourceId(entry.source, entry.id)
                                     Log.d("DetailFallback", "补齐 source=${entry.source} id=${entry.id} -> ${detail?.let { "${it.title}(${it.episodes.size}集)" } ?: "null"}")
+                                    // 第一次直取失败（瞬时网络问题）时，这里补到的那条同样落锚点
+                                    detail?.doubanId?.toString()
+                                        ?.takeIf { it.isNotBlank() && it != "0" }
+                                        ?.let { anchorDoubanId = it }
                                     if (detail != null && detail.episodes.isNotEmpty()) {
                                         rawResults = SearchService.deduplicateResults(rawResults + detail)
                                     }
@@ -301,15 +328,16 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     //    组未识别到之前展示空（此时仍在加载页，不暴露会「广→窄」收缩的全集，避免跳变）；
     //    搜索结束仍未识别到组，则回退展示全部命中结果。
     //    必须严格过滤标题，杜绝与当前剧目无关的异质源混入（如扫黑风暴混入龙餐馆）
-    LaunchedEffect(rawResults, state.sourcesComplete, entry) {
+    LaunchedEffect(rawResults, state.sourcesComplete, entry, anchorDoubanId) {
         val displayed = when (entry) {
             is DetailEntry.History -> {
                 // 从播放记录/收藏夹进入：按「宽松标题匹配」保留全量已命中源，避免聚合拆组丢失其余十几个源；
                 //   入口对应的源(source+id) 是强标识 —— 无论标题如何都必须保留，并稳定排到首位。
+                //   锚点（doubanId）已知时，带不同豆瓣 ID 的结果一律剔除：那是**确定**的别的影片。
                 val entryKey = "${entry.source}+${entry.id}"
                 rawResults.filter {
                     sourceKey(it) == entryKey ||
-                        SourceFilter.matchesHistory(it, entry.title, entry.year)
+                        SourceFilter.matchesHistory(it, entry.title, entry.year, anchorDoubanId)
                 }.sortedByDescending { sourceKey(it) == entryKey }
             }
             else -> rawResults.filter {
@@ -373,8 +401,20 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         }
     }
 
-    LaunchedEffect(rawResults, state.sourcesComplete, entry) {
+    LaunchedEffect(rawResults, state.sourcesComplete, entry, anchorDoubanId) {
         if (entry !is DetailEntry.History && entry !is DetailEntry.SearchAggregate) return@LaunchedEffect
+        // History 入口且已锚定 doubanId：身份是确定的，不再做「>=2 个源认同」的多数表决。
+        //   旧逻辑在「标题宽松匹配」的集合里投票，同名/近名的别的片源更多时票数赢，
+        //   hero 被换成别的影片 —— 这就是「历史里点《九门》变成别的影片」。
+        //   锚点一旦到达，即使之前已用错误 doubanId 结算过，也立刻改判到锚点（5B 会重新拉详情覆盖 hero）。
+        val anchor = if (entry is DetailEntry.History) anchorDoubanId else null
+        if (anchor != null) {
+            if (tier2Target != anchor) {
+                Log.d("DetailAnchor", "tier2 改判为锚点 doubanId=$anchor（原为 ${tier2Target ?: "无"}）")
+                tier2Target = anchor
+            }
+            return@LaunchedEffect
+        }
         val tier2 = DetailSourceResolver.tier2DoubanId(rawResults)
         if (tier2 != null && tier2Target == null) {
             tier2Target = tier2
@@ -468,19 +508,40 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         } catch (e: Exception) { android.util.Log.w("DetailScreen", "收藏列表加载失败", e) }
     }
 
-    // 默认选中源：History 优先选中来源 source+id；否则最近播放记录，再否则第一个
-    LaunchedEffect(state.sources, state.playRecords, entry) {
+    // 默认选中源：History 优先选中来源 source+id；否则锚点豆瓣 ID 相同的源，
+    // 再否则 vod_name 与记录一致的源，再否则最近播放记录，最后才第一个。
+    // v2.9.24：原来只有「来源 source+id」一条判据，一旦那条源本次没取到（改名/限流/超时），
+    //   就直接落到「最近播放过的源」或「第一个源」—— 历史里点《九门》播出别的影片就是这么来的。
+    LaunchedEffect(state.sources, state.playRecords, entry, anchorDoubanId) {
         val current = state.selectedSourceKey
         val stillValid = current != null && state.sources.any { sourceKey(it) == current }
         if (!stillValid && state.sources.isNotEmpty()) {
-            val historyPick = (entry as? DetailEntry.History)?.let { h ->
+            val historyEntry = entry as? DetailEntry.History
+            val historyPick = historyEntry?.let { h ->
                 state.sources.firstOrNull { sourceKey(it) == "${h.source}+${h.id}" }
+            }
+            // 同一部片的其它源：豆瓣 ID 相同，或采集站标题与记录里的 vod_name 严格等价。
+            //   这两条都只是「同一部片」的近似判据，比不上 source+id，但远比「第一个源」可靠。
+            val sameFilmPick = historyEntry?.let { h ->
+                state.sources.firstOrNull { src ->
+                    (anchorDoubanId != null && src.doubanId?.toString() == anchorDoubanId) ||
+                        (h.searchTitle.isNotBlank() && titlesMatch(src.title, h.searchTitle))
+                }
             }
             val recordPick = state.sources
                 .mapNotNull { src -> state.playRecords[sourceKey(src)]?.let { rec -> src to rec.saveTime } }
                 .maxByOrNull { it.second }
                 ?.first
-            val pick = historyPick ?: recordPick ?: state.sources.first()
+            val pick = historyPick ?: sameFilmPick ?: recordPick ?: state.sources.first()
+            if (historyEntry != null && historyPick == null && sameFilmPick == null) {
+                // 原源与原片都没定位到：明确留痕，避免「静默换片」让问题无从追查。
+                //   此时按钮区仍可手动换源，绝不阻断观看。
+                Log.w(
+                    "DetailAnchor",
+                    "⚠ 未定位到原源原片（source=${historyEntry.source} id=${historyEntry.id} " +
+                        "anchor=${anchorDoubanId ?: "无"}），已回退到「${pick.title}」— 如内容不符请手动换源",
+                )
+            }
             state = state.copy(selectedSourceKey = sourceKey(pick))
         }
     }

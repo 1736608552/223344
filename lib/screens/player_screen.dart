@@ -3247,21 +3247,27 @@ class _PlayerScreenState extends State<PlayerScreen>
         final pid = widget.videoInfo.id;
         pinnedSource = ps;
         pinnedId = pid;
-        try {
-          final direct = await SearchService.getDetailSync(ps, pid);
-          if (!mounted) return;
-          if (direct.isNotEmpty) {
+        // v2.9.24：改成**并发**直取，不再 await。死链源要等满默认超时（10s+），
+        //   串行等待会把本来正常的历史/收藏入口起播一起拖慢（手机端反馈无问题，
+        //   说明这条链路本来就是通的 —— 不能因为加固反而变慢）。
+        //   直取结果到了再 applyBatch，命中就钉住，没命中则照旧走标题搜索。
+        unawaited(() async {
+          try {
+            final direct = await SearchService.getDetailSync(ps, pid);
+            if (!mounted) return;
+            if (direct.isNotEmpty) {
+              DiaryService.add(
+                  '[SourceFilter] 入口直取成功: source=$ps id=$pid 命中=${direct.length}');
+              applyBatch(direct);
+            } else {
+              DiaryService.add(
+                  '[SourceFilter] 入口直取为空，回退标题搜索: source=$ps id=$pid');
+            }
+          } catch (e) {
             DiaryService.add(
-                '[SourceFilter] 入口直取成功: source=$ps id=$pid 命中=${direct.length}');
-            applyBatch(direct);
-          } else {
-            DiaryService.add(
-                '[SourceFilter] 入口直取为空，回退标题搜索: source=$ps id=$pid');
+                '[SourceFilter] 入口直取异常，回退标题搜索: source=$ps id=$pid err=$e');
           }
-        } catch (e) {
-          DiaryService.add(
-              '[SourceFilter] 入口直取异常，回退标题搜索: source=$ps id=$pid err=$e');
-        }
+        }());
       }
 
       if (useLocalDirect) {

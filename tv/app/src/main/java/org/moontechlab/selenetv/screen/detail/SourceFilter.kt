@@ -76,12 +76,29 @@ object SourceFilter {
      *
      * 刻意**不**做「模糊相似度」：宁缺毋滥，串片的代价远大于少一个源；
      * 真正强匹配由调用方用 `source+id` 直接注入，不走本函数。
+     *
+     * v2.9.24 两处收紧（用户反馈「历史里点《九门》打开却是别的影片」）
+     * ---------------------------------------------------------------------------
+     * a) 包含规则加了 `shorter.length >= 3`。旧规则对 2 字标题是致命的：
+     *    `九门`(2) ⊂ `老九门`(3)，长度比 2*10=20 >= 3*6=18 → 通过，于是
+     *    《老九门》的源被当成《九门》的源混进详情页；再叠上 tier2 多数表决，
+     *    hero 直接被换成《老九门》（豆瓣 ID 票数更多的一方赢），用户看到的就是
+     *    「点开变成别的影片」。2 字标题没有「省略前后缀」的空间，必须严格相等。
+     * b) 新增 [anchorDoubanId]：入口那条 source+id 直取回来的 `vod_douban_id`
+     *    是「同一部片」的硬判据 —— 双方都带 ID 时**只认 ID**（相同放行、不同拒绝），
+     *    不再让标题参与，从根本上杜绝同名不同片、前后缀相近的串片。
      */
     fun matchesHistory(
         result: SearchResult,
         title: String,
         year: String,
+        /** 入口 source+id 直取到的豆瓣 ID；为空则退化为纯标题规则。 */
+        anchorDoubanId: String? = null,
     ): Boolean {
+        val resultDoubanId = result.doubanId?.toString()?.takeIf { it.isNotBlank() && it != "0" }
+        val anchor = anchorDoubanId?.takeIf { it.isNotBlank() && it != "0" }
+        // 双方都带豆瓣 ID：ID 就是身份，不必再看标题与年份（采集站命名差异不该影响判断）。
+        if (anchor != null && resultDoubanId != null) return resultDoubanId == anchor
         if (!yearsCompatible(result.year, year)) return false
         val a = normalizeTitleForMatch(result.title)
         val b = normalizeTitleForMatch(title)
@@ -90,7 +107,11 @@ object SourceFilter {
 
         val shorter = if (a.length <= b.length) a else b
         val longer = if (a.length <= b.length) b else a
-        if (longer.contains(shorter) && shorter.length * 10 >= longer.length * 6) return true
+        // 2 字标题不做包含匹配：没有省略前后缀的空间，只会串片（九门 / 老九门）。
+        if (shorter.length >= 3 &&
+            longer.contains(shorter) &&
+            shorter.length * 10 >= longer.length * 6
+        ) return true
 
         val segsA = splitTitleSegments(a)
         val segsB = splitTitleSegments(b)

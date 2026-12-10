@@ -33,12 +33,13 @@ import org.moontechlab.selenetv.model.SearchResult
  */
 class SourceFilterHistoryMatchTest {
 
-    private fun result(title: String, year: String = "2019") = SearchResult(
+    private fun result(title: String, year: String = "2019", doubanId: Long? = null) = SearchResult(
         id = "1",
         title = title,
         source = "test",
         sourceName = "测试源",
         year = year,
+        doubanId = doubanId,
     )
 
     @Test
@@ -124,6 +125,46 @@ class SourceFilterHistoryMatchTest {
                 result("盗墓笔记之重启&秦岭神树", "2020"),
                 "盗墓笔记之怒海潜沙&秦岭神树",
                 "2020",
+            )
+        )
+    }
+
+    // ===== v2.9.24：用户反馈「历史里点《九门》打开变成别的影片」 =====
+
+    @Test
+    fun `2 字标题不得被包含规则串片 - 九门 vs 老九门`() {
+        // 「九门」(2) ⊂ 「老九门」(3)，长度比 20/18 → 旧规则通过，于是《老九门》的源
+        // 被当成《九门》的源混进详情页，tier2 投票再把 hero 换成《老九门》。
+        // 2 字标题没有省略前后缀的空间，必须严格相等。
+        // 年份留空：很多聚合结果 year 为空，年份判据此时不生效，正好验证标题判据本身。
+        assertFalse(
+            SourceFilter.matchesHistory(result("老九门", ""), "九门", "")
+        )
+    }
+
+    @Test
+    fun `锚点豆瓣 ID 不同必须拒绝 - 同名不同片`() {
+        // 同名不同片（翻拍/续作/同题材）靠标题永远分不开，只有豆瓣 ID 能定性。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("九门", "", doubanId = 111),
+                "九门",
+                "",
+                anchorDoubanId = "222",
+            )
+        )
+    }
+
+    @Test
+    fun `锚点豆瓣 ID 相同必须命中 - 采集站改名也要放行`() {
+        // 锚点来自入口 source+id 直取的 vod_douban_id：ID 相同就是同一部片，
+        // 标题/年份差异（采集站乱填年份是常态）都不该阻挡。
+        assertTrue(
+            SourceFilter.matchesHistory(
+                result("老九门2016", "2016", doubanId = 222),
+                "九门",
+                "2026",
+                anchorDoubanId = "222",
             )
         )
     }
