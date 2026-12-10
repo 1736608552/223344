@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.annotation.MainThread
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -55,27 +56,35 @@ class PlayerController(
     private val forceLimitedRange = java.util.concurrent.atomic.AtomicBoolean(true)
 
     /**
-     * v2.9.27：32 位进程改用 TextureView 合成图层（64 位仍走 SurfaceView 硬件直通）。
+     * v2.9.30：画面合成方式改为**纯手动开关**，默认回到 v2.9.26 的 SurfaceView 硬件直通。
      *
-     * 现场事实：同一个包、同一部片、同一台电视 —— **32 位进程画面黑，64 位进程正常**。
-     * 这条对比把范围一下子锁死了：
-     *   - 与片源无关（同一部片）
-     *   - 与电视的 HDMI / 图像模式无关（同一台电视、同一个接口）
-     *   - 与色彩标记是否写进 MediaFormat 无关（v2.9.26 两条路都写了 KEY_COLOR_RANGE=LIMITED）
-     * 只剩一个变量：**视频帧进显示控制器的通道**。
+     * 背景：v2.9.27 为了修「32 位进程画面偏黑」按 ABI 自动切到 TextureView，黑是好了，
+     * 但装机反馈变成「好卡、画面掉帧」——TextureView 把每帧 YUV 拷进 GPU 纹理、由 Mali
+     * 采样成 RGBA，再让 SurfaceFlinger 和界面层一起做 GPU 合成，视频从此不走 HWC 硬件
+     * 叠加平面。老盒子（S905/T962 一类，Mali-450 级 GPU）上 1080p 就吃不住。
+     * SurfaceView 走 gralloc 直通 → 晶晨 VPP → 显示控制器硬件叠加，GPU 完全不参与。
      *
-     * 两条通道的差别：
-     *   SurfaceView（硬件直通）→ 解码器输出的 YUV 帧经 gralloc 直接进晶晨 VPP，
-     *     范围由 VPP 按自己的口径解读。32 位固件（Android 6/7，T962/S905）的 VPP 对
-     *     「未标注 / 标注不认」的 buffer 一律按全范围 0-255 送出去 → 16 以下黑位被砍 → 画面发黑。
-     *   TextureView（GPU 合成）→ 同一帧由 Mali 走 YUV→RGB 采样，产出的 RGBA 层进入
-     *     SurfaceFlinger 的普通合成队列，与系统 UI 完全同一条链路。
+     * 结论：偏黑和掉帧在 32 位老固件上是互斥的，自动化选哪边都会得罪一半场景。
+     * 所以把选择权交出去：默认「流畅」（false = SurfaceView），觉得发黑再去
+     * 设置 → 播放 → 画面合成 切到「色彩修正」（true = TextureView），值持久化。
      *
-     * 判据就是用户给的那句话：**UI 正常、只有视频黑** → 把视频也搬到 UI 那条链路上。
-     * 64 位进程走 SurfaceView 本来就正常（64 位固件的 VPP 认 range 标注），不动它，
-     * 避免平白丢掉零拷贝和 HDR 元数据。
+     * [textureSurfaceMode] 是 Compose 可观察状态：切换后 [VideoSurface] 里 key() 变化，
+     * PlayerView 连同它的 Surface/TextureView 一起重建，ExoPlayer 由 `player = exo` 自动
+     * 换绑输出面，不需要重建播放器、不打断当前播放进度。
      */
-    private val useTextureSurface = java.util.concurrent.atomic.AtomicBoolean(!isProcess64Bit())
+    private val textureSurfaceMode =
+        androidx.compose.runtime.mutableStateOf(org.moontechlab.selenetv.service.AppDataService.isTvGlSurface())
+
+    /** 非 Compose 线程（播放内核代码）读表面类型时用这个，避免在渲染线程里读状态。 */
+    private val useTextureSurface =
+        java.util.concurrent.atomic.AtomicBoolean(textureSurfaceMode.value)
+
+    /** 供设置页切换后立即生效：改偏好 + 改开关 + 触发重组。 */
+    fun setTextureSurface(enabled: Boolean) {
+        org.moontechlab.selenetv.service.AppDataService.setTvGlSurface(enabled)
+        useTextureSurface.set(enabled)
+        textureSurfaceMode.value = enabled
+    }
 
     /**
      * v2.7.83: 「所有源默认最高分辨率播放」
@@ -525,39 +534,43 @@ class PlayerController(
 
     @Composable
     override fun VideoSurface(modifier: Modifier) {
-        // v2.9.27：按进程位数选视频表面。
-        //   32 位 → texture_view：GPU 合成，与系统 UI 同链路，规避 32 位固件 VPP 的范围误判；
-        //   64 位 → surface_view：硬件直通零拷贝，保留 HDR 元数据与 VPU 直出。
+        // v2.9.30：表面类型由设置页的「画面合成」决定，默认 surface_view（硬件直通、最流畅）。
+        //   surface_view  → 解码器 YUV 经 gralloc 直通晶晨 VPP，硬件叠加，零拷贝；暗部可能压黑。
+        //   texture_view  → Mali 采样成 RGBA 交给 SurfaceFlinger 合成；色彩正常，老盒子掉帧。
         // 两个 layout 除 surface_type 外完全一致（controller=false / resize_mode=fit）。
-        AndroidView(
-            factory = { ctx ->
-                val textureMode = useTextureSurface.get()
-                val layoutRes = if (textureMode) {
-                    org.moontechlab.selenetv.R.layout.player_view_texture
-                } else {
-                    org.moontechlab.selenetv.R.layout.player_view_surface
-                }
-                android.util.Log.i(
-                    "VideoSurface",
-                    "视频表面 = ${if (textureMode) "texture_view" else "surface_view"}" +
-                        "（${if (isProcess64Bit()) "64" else "32"} 位进程, sdk=${android.os.Build.VERSION.SDK_INT}," +
-                        " ABI=${android.os.Build.SUPPORTED_ABIS.joinToString(",")})",
-                )
-                (android.view.LayoutInflater.from(ctx)
-                    .inflate(layoutRes, null) as PlayerView)
-                    .apply {
-                        useController = false
-                        player = exo
-                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                        resizeMode = exoResizeMode(this@PlayerController.resizeMode)
+        // key(textureMode)：切换时整棵 AndroidView 重建，PlayerView 换绑新 Surface，
+        //   播放器实例与播放位置都不动，所以切完接着播、不回到片头。
+        val textureMode = textureSurfaceMode.value
+        key(textureMode) {
+            AndroidView(
+                factory = { ctx ->
+                    val layoutRes = if (textureMode) {
+                        org.moontechlab.selenetv.R.layout.player_view_texture
+                    } else {
+                        org.moontechlab.selenetv.R.layout.player_view_surface
                     }
-                    .also { playerView = it }
-            },
-            onRelease = {
-                playerView?.player = null
-                playerView = null
-            },
-            modifier = modifier,
-        )
+                    android.util.Log.i(
+                        "VideoSurface",
+                        "视频表面 = ${if (textureMode) "texture_view" else "surface_view"}" +
+                            "（${if (isProcess64Bit()) "64" else "32"} 位进程, sdk=${android.os.Build.VERSION.SDK_INT}," +
+                            " ABI=${android.os.Build.SUPPORTED_ABIS.joinToString(",")})",
+                    )
+                    (android.view.LayoutInflater.from(ctx)
+                        .inflate(layoutRes, null) as PlayerView)
+                        .apply {
+                            useController = false
+                            player = exo
+                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                            resizeMode = exoResizeMode(this@PlayerController.resizeMode)
+                        }
+                        .also { playerView = it }
+                },
+                onRelease = {
+                    playerView?.player = null
+                    playerView = null
+                },
+                modifier = modifier,
+            )
+        }
     }
 }

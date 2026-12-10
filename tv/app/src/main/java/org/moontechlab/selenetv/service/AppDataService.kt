@@ -861,6 +861,32 @@ object AppDataService {
         DohDns.clearCache()
     }
 
+    // ==================== 画面合成方式（色彩修正 / 硬件直通） ====================
+
+    /**
+     * [KEY_TV_GL_SURFACE] 视频画面走哪条显示通道 —— 一个纯手动的二选一开关。
+     *
+     *   false（默认）= SurfaceView 硬件直通：解码器 YUV → gralloc → 晶晨 VPP → 显示控制器
+     *     硬件叠加平面。GPU 不参与，零拷贝，帧率最高。代价：32 位固件的 VPP 不认未标注
+     *     的 buffer 范围，画面暗部会压死（「偏黑」）。
+     *   true = TextureView GPU 合成：每一帧由 Mali 采样成 RGBA，与系统 UI 同一条合成链路，
+     *     暗部正常。代价：多一次全屏 GPU 拷贝 + 一次 SurfaceFlinger 合成，老盒子掉帧。
+     *
+     * 两件事在 32 位老固件上是物理互斥的，没有第三条路，所以把选择权交给用户：
+     * 默认按「流畅优先」走硬件直通，觉得发黑就去设置里切一次，配置随进程重启保持。
+     *
+     * 为什么不做成「按位数自动」：v2.9.27 那样按 ABI 自动切，等于强迫所有 32 位用户
+     * 用掉帧换色彩，装机反馈是「好卡」。默认值必须是用户上一次真实体验里更难受的那一端
+     * 的相反面 —— 掉帧比偏黑更影响看剧。
+     */
+    private const val KEY_TV_GL_SURFACE = "tv_gl_surface"
+
+    fun isTvGlSurface(): Boolean = prefs.getBoolean(KEY_TV_GL_SURFACE, false)
+
+    fun setTvGlSurface(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TV_GL_SURFACE, enabled).apply()
+    }
+
     fun getDohProvider(): String {
         return prefs.getString(KEY_DOH_PROVIDER, DohProvider.ALI.id) ?: DohProvider.ALI.id
     }
