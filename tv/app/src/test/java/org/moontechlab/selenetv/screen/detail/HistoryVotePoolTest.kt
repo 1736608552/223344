@@ -74,7 +74,7 @@ class HistoryVotePoolTest {
     }
 
     @Test
-    fun `入口 source+id 命中但片名不符时不得入池（v2.9.29）`() {
+    fun `入口 source+id 命中但片名不符时不得入池（v2-9-29）`() {
         // 现场日志（v2.9.28 装包，2026-12-10 13:29）：
         //   入口「提欧奥特曼」 → ukuapi88/69775 → 直取返回「ONE DAY 平安夜的风波」
         // 这条 source+id 带着**错片的 doubanId**（36455035），旧逻辑无条件入池，

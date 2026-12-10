@@ -60,7 +60,7 @@ class AnchorSelfProofTest {
     // ── 2. 近名 / 短标题 ──────────────────────────────────────────────────────
 
     @Test
-    fun `九门 与 九门2026 不是同一部 —— 裸 contains 会放行，这正是 v2.9.28 的漏点`() {
+    fun `九门 与 九门2026 不是同一部 —— 裸 contains 会放行，这正是 v2-9-28 的漏点`() {
         // titlesLookSame 拦得住（短方 2 字 + 分段无交集）
         assertFalse(SourceFilter.titlesLookSame("九门", "九门2026"))
         // 旧口径（titleOverlaps 的裸 contains）确实放行 —— 钉死旧行为
