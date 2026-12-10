@@ -46,7 +46,8 @@ object DetailSourceResolver {
      *   1. `source+id` 完全命中 —— 播放记录里存的就是「哪个源的第几号片」；
      *   2. 标题严格等价（[titlesMatch]，已抹平「第一季」）—— 不做包含、不做分词，
      *      「九门」与「老九门」在这里**不等价**（包含匹配是源的筛选用法，不能用来定身份）。
-     * 年份只在双方都非空时作否决项：采集站年份经常缺，缺不等于不同。
+     * 年份只用于「靠标题推断」的那条路径加固：`source+id` 命中时年份不参与否决
+     * （记录里存的 source+id 就是身份本身，标题和年份都可能有历史偏差）。
      *
      * @param results 标题搜索返回的全部结果
      * @param searchTitle 记录里存的搜索关键词（可能与展示标题不同）
@@ -61,11 +62,14 @@ object DetailSourceResolver {
     ): List<SearchResult> {
         val entryKey = "$source+$id"
         return results.filter { r ->
-            val sameItem = sourceKey(r) == entryKey
+            // source+id 本身就是身份，年份不参与否决。
+            //   （与 DetailScreen 展示源派生的「sourceKey(it) == entryKey || matchesHistory(...)」
+            //   同一口径：入口那条源无论标题年份如何都必须保留。）
+            if (sourceKey(r) == entryKey) return@filter true
             val sameTitle = titlesMatch(r.title, title) ||
                 (searchTitle.isNotBlank() && titlesMatch(r.title, searchTitle))
-            if (!sameItem && !sameTitle) return@filter false
-            // 年份否决复用源列表的同一口径（空 / "未知" / "unknown" 一律视为不否决）
+            if (!sameTitle) return@filter false
+            // 靠标题推断同一部时才用年份加固；口径复用源列表（空 / "未知" / "unknown" 不否决）
             SourceFilter.yearsCompatible(r.year, year)
         }
     }
