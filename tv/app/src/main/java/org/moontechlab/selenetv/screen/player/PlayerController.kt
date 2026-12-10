@@ -55,6 +55,29 @@ class PlayerController(
     private val forceLimitedRange = java.util.concurrent.atomic.AtomicBoolean(true)
 
     /**
+     * v2.9.27：32 位进程改用 TextureView 合成图层（64 位仍走 SurfaceView 硬件直通）。
+     *
+     * 现场事实：同一个包、同一部片、同一台电视 —— **32 位进程画面黑，64 位进程正常**。
+     * 这条对比把范围一下子锁死了：
+     *   - 与片源无关（同一部片）
+     *   - 与电视的 HDMI / 图像模式无关（同一台电视、同一个接口）
+     *   - 与色彩标记是否写进 MediaFormat 无关（v2.9.26 两条路都写了 KEY_COLOR_RANGE=LIMITED）
+     * 只剩一个变量：**视频帧进显示控制器的通道**。
+     *
+     * 两条通道的差别：
+     *   SurfaceView（硬件直通）→ 解码器输出的 YUV 帧经 gralloc 直接进晶晨 VPP，
+     *     范围由 VPP 按自己的口径解读。32 位固件（Android 6/7，T962/S905）的 VPP 对
+     *     「未标注 / 标注不认」的 buffer 一律按全范围 0-255 送出去 → 16 以下黑位被砍 → 画面发黑。
+     *   TextureView（GPU 合成）→ 同一帧由 Mali 走 YUV→RGB 采样，产出的 RGBA 层进入
+     *     SurfaceFlinger 的普通合成队列，与系统 UI 完全同一条链路。
+     *
+     * 判据就是用户给的那句话：**UI 正常、只有视频黑** → 把视频也搬到 UI 那条链路上。
+     * 64 位进程走 SurfaceView 本来就正常（64 位固件的 VPP 认 range 标注），不动它，
+     * 避免平白丢掉零拷贝和 HDR 元数据。
+     */
+    private val useTextureSurface = java.util.concurrent.atomic.AtomicBoolean(!isProcess64Bit())
+
+    /**
      * v2.7.83: 「所有源默认最高分辨率播放」
      *
      * ExoPlayer 默认是自适应 ABR（DefaultTrackSelector 默认参数）：起播先选低码率，
@@ -502,11 +525,26 @@ class PlayerController(
 
     @Composable
     override fun VideoSurface(modifier: Modifier) {
-        // surface_view 硬件直通图层：视频像素直通 VPU 视频处理单元，零拷贝，杜绝机顶盒掉帧（见 R.layout.player_view_surface）。
+        // v2.9.27：按进程位数选视频表面。
+        //   32 位 → texture_view：GPU 合成，与系统 UI 同链路，规避 32 位固件 VPP 的范围误判；
+        //   64 位 → surface_view：硬件直通零拷贝，保留 HDR 元数据与 VPU 直出。
+        // 两个 layout 除 surface_type 外完全一致（controller=false / resize_mode=fit）。
         AndroidView(
             factory = { ctx ->
+                val textureMode = useTextureSurface.get()
+                val layoutRes = if (textureMode) {
+                    org.moontechlab.selenetv.R.layout.player_view_texture
+                } else {
+                    org.moontechlab.selenetv.R.layout.player_view_surface
+                }
+                android.util.Log.i(
+                    "VideoSurface",
+                    "视频表面 = ${if (textureMode) "texture_view" else "surface_view"}" +
+                        "（${if (isProcess64Bit()) "64" else "32"} 位进程, sdk=${android.os.Build.VERSION.SDK_INT}," +
+                        " ABI=${android.os.Build.SUPPORTED_ABIS.joinToString(",")})",
+                )
                 (android.view.LayoutInflater.from(ctx)
-                    .inflate(org.moontechlab.selenetv.R.layout.player_view_surface, null) as PlayerView)
+                    .inflate(layoutRes, null) as PlayerView)
                     .apply {
                         useController = false
                         player = exo

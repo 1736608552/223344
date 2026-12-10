@@ -51,6 +51,37 @@ object ColorProbe {
         ) {
             emit(format, "input")
         }
+
+        /**
+         * v2.9.27：把「实际选中的解码器」打出来。
+         *
+         * 为什么必须打这一条：32 位与 64 位的行为差异，有一半概率不是「同一个解码器对 range
+         * 的处理不同」，而是「两边根本选了不同的解码器」——
+         * 32 位固件上 `OMX.amlogic.hevc.decoder` 常缺失（用户日志里就有
+         * `MediaCodecInfo NoSupport hvc1.1.6.L186`），于是 ExoPlayer 回落到
+         * `c2.android.hevc.decoder` 软解，而软解输出的是**未标注 range 的 YUV**。
+         *
+         * 判读：
+         *   decoder 含 `amlogic` / `amvdec` → 硬解，range 走 VPP；
+         *   decoder 含 `c2.android` / `OMX.google` → 软解，range 由 GPU 合成决定；
+         *   两条路的修法不同，所以必须先看到名字。
+         */
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            val bit = if (isProcess64Bit()) "64" else "32"
+            val surface = if (isProcess64Bit()) "surface_view" else "texture_view"
+            val soft = decoderName.contains("c2.android") || decoderName.contains("OMX.google") ||
+                decoderName.contains("FFmpeg")
+            val line = "trigger=decoder decoder=$decoderName kind=${if (soft) "SOFT" else "HARD"}" +
+                " bit=$bit sdk=${android.os.Build.VERSION.SDK_INT}" +
+                " abi=${android.os.Build.SUPPORTED_ABIS.joinToString(",")} surface=$surface"
+            Log.i(TAG, line)
+            HongguoDiagnostic.log("INFO", "player", "VIDEO_DECODER", line)
+        }
     }
 
     /**
