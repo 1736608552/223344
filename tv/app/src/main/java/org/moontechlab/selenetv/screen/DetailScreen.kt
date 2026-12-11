@@ -28,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -44,9 +45,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
@@ -123,6 +126,17 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     // 以规避「5B 连跑两遍 + 命中缓存」时 tmdbTrigger null→Q 抖动被 5C 漏掉、加载页卡死的问题。
     var tmdbTrigger by remember(entry) { mutableStateOf<TmdbArtQuery?>(null) }
 
+    // v2.9.34 豆瓣入口过滤锚年份（与历史入口同源对齐）：
+    //   历史入口的 year 存的是详情级 hero（豆瓣详情 year=首播年）；分类入口的 entry.year
+    //   却来自 DoubanItem.toDoubanMovie() 的 extractYear(card_subtitle) —— 列表卡副标题常是
+    //   建档/备案年。实测（2026-12-11）：云初令(37069655) 列表卡 2025、详情 2026，采集站
+    //   全标 2026 → 旧锚把 5 个未填豆瓣 ID 的源整批拒掉，分类点开只剩 2 个真 ID 源，
+    //   而历史入口同剧 12 源。修法：Douban 入口先等详情结算，用详情 year 当锚（详情拉取
+    //   失败/超时降级回 entry.year 保持现状）；等待点在主 effect 的 startSearch 之前，
+    //   判定点在 accept() 与 rawResults 重过滤。详情页本来就在转圈等详情，零感知成本。
+    var anchorYear by remember(entry) { mutableStateOf(entry.year) }
+    var anchorYearSettled by remember(entry) { mutableStateOf(false) }
+
     DisposableEffect(Unit) {
         onDispose { SearchService.stopSearch() }
     }
@@ -131,7 +145,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     // 入口接受规则
     fun accept(result: SearchResult): Boolean = when (entry) {
-        is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, entry.year)
+        is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
         is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
         // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
         //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
@@ -318,6 +332,16 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                     state = state.copy(sourcesComplete = true)
                     return@LaunchedEffect
                 }
+                // v2.9.34 豆瓣入口：等锚年份结算再开搜（最多 3s）。列表 card_subtitle 常是
+                //   建档年（云初令列表卡 2025），采集站标首播年 2026 → 旧锚让年份闸门把
+                //   未填 ID 的源整批拒掉。详情页本来就在转圈等详情，这里多等 0.5~1s 用户
+                //   无感知，换来锚从首个源到达前就正确——已到的结果无需重过滤。
+                //   超时/详情失败时 anchorYearSettled 也会置位（见豆瓣详情 effect），
+                //   anchorYear 保持 entry.year，行为退回 v2.9.33。
+                if (entry is DetailEntry.Douban) {
+                    withTimeoutOrNull(3_000) { snapshotFlow { anchorYearSettled }.first { it } }
+                        ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（3s），降级用列表年份 ${entry.year} 开搜")
+                }
                 SearchService.eventFlow
                     .onSubscription {
                         scope.launch(Dispatchers.IO) { SearchService.startSearch(query) }
@@ -406,7 +430,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             }
             else -> rawResults.filter {
                 when (entry) {
-                    is DetailEntry.Douban -> SourceFilter.matchesContent(it, entry.doubanId, entry.title, entry.year)
+                    is DetailEntry.Douban -> SourceFilter.matchesContent(it, entry.doubanId, entry.title, anchorYear)
                     is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(it, entry.title, entry.year)
                     else -> true
                 }
@@ -423,6 +447,17 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
             state = state.copy(detailsLoading = true, detailsError = null)
             when (val resp = doubanService.getDoubanDetails(entry.doubanId)) {
                 is ApiResponse.Success -> {
+                    // v2.9.34：详情 year（首播年）作为过滤锚年份，与历史入口的 hero 年份同源。
+                    //   列表卡副标题常是建档年（云初令 列表2025 vs 详情2026），采集站统一标
+                    //   首播年 → 旧锚让 matchesContent 年份闸门整批拒绝未填 ID 的源。
+                    //   取 4 位数字兜底（详情 year 理论上是纯年份，防接口返回带括号备注）。
+                    Regex("""\d{4}""").find(resp.data.year)?.value?.let { detailYear ->
+                        if (detailYear != anchorYear) {
+                            Log.d("DetailAnchor", "豆瓣入口锚年份以详情为准：${anchorYear} → $detailYear")
+                            anchorYear = detailYear
+                        }
+                    }
+                    anchorYearSettled = true
                     val q = tmdbQueryTitle(resp.data.originalTitle, resp.data.title)
                     if (q != null) {
                         // 有可用标题 → 保持加载页，交由 TMDB effect 结算 detailsLoading
@@ -433,7 +468,12 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                     }
                 }
                 // 豆瓣详情拉取失败时优雅降级，使用海报卡片/播放源信息正常展示详情与播放按钮，不再整页报错阻断观看
-                is ApiResponse.Error -> state = state.copy(detailsError = null, detailsLoading = false)
+                is ApiResponse.Error -> {
+                    // v2.9.34：详情失败也必须结算锚（否则搜索 effect 会白等 3s）——
+                    // anchorYear 保持 entry.year，行为与 v2.9.33 一致。
+                    anchorYearSettled = true
+                    state = state.copy(detailsError = null, detailsLoading = false)
+                }
             }
         }
     }
