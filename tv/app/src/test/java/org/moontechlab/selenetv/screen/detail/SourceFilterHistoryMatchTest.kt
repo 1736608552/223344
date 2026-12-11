@@ -143,9 +143,11 @@ class SourceFilterHistoryMatchTest {
     }
 
     @Test
-    fun `锚点豆瓣 ID 不同必须拒绝 - 同名不同片`() {
-        // 同名不同片（翻拍/续作/同题材）靠标题永远分不开，只有豆瓣 ID 能定性。
-        assertFalse(
+    fun `ID 不再参与判定 - 片名相同即命中 v2-9-31 回退`() {
+        // v2.9.24 的「双方带 ID 只认 ID」因采集站 vod_douban_id 错填率高，
+        // 把片名正确的源整批踢掉（电视实测只剩 4 源）。回退 22 版后
+        // ID 不再看，九门 == 九门 照常命中。
+        assertTrue(
             SourceFilter.matchesHistory(
                 result("九门", "", doubanId = 111),
                 "九门",
@@ -156,10 +158,10 @@ class SourceFilterHistoryMatchTest {
     }
 
     @Test
-    fun `锚点豆瓣 ID 相同必须命中 - 采集站改名也要放行`() {
-        // 锚点来自入口 source+id 直取的 vod_douban_id：ID 相同就是同一部片，
-        // 标题/年份差异（采集站乱填年份是常态）都不该阻挡。
-        assertTrue(
+    fun `ID 不再救场 - 片名与年份不符仍拒绝 v2-9-31 回退`() {
+        // 22 版语义：ID 只留给投票池用，源列表过滤不因 ID 相同而放宽。
+        // 老九门2016(2016) vs 九门(2026)：年份冲突 + 2 字补丁，双重拒绝。
+        assertFalse(
             SourceFilter.matchesHistory(
                 result("老九门2016", "2016", doubanId = 222),
                 "九门",

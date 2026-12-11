@@ -77,40 +77,56 @@ object SourceFilter {
      * 刻意**不**做「模糊相似度」：宁缺毋滥，串片的代价远大于少一个源；
      * 真正强匹配由调用方用 `source+id` 直接注入，不走本函数。
      *
-     * v2.9.24 两处收紧（用户反馈「历史里点《九门》打开却是别的影片」）
-     * ---------------------------------------------------------------------------
-     * a) 包含规则加了 `shorter.length >= 3`。旧规则对 2 字标题是致命的：
-     *    `九门`(2) ⊂ `老九门`(3)，长度比 2*10=20 >= 3*6=18 → 通过，于是
-     *    《老九门》的源被当成《九门》的源混进详情页；再叠上 tier2 多数表决，
-     *    hero 直接被换成《老九门》（豆瓣 ID 票数更多的一方赢），用户看到的就是
-     *    「点开变成别的影片」。2 字标题没有「省略前后缀」的空间，必须严格相等。
-     * b) 新增 [anchorDoubanId]：入口那条 source+id 直取回来的 `vod_douban_id`
-     *    是「同一部片」的硬判据 —— 双方都带 ID 时**只认 ID**（相同放行、不同拒绝），
-     *    不再让标题参与，从根本上杜绝同名不同片、前后缀相近的串片。
+     * v2.9.31 回退到 v2.9.22 判定体（用户实测「热门剧只剩 4 个源，肯定不止」）：
+     *  - v2.9.24 的「双方都带豆瓣 ID 时只认 ID、不等直接拒绝」是源列表变窄的
+     *    直接原因 —— 采集站 `vod_douban_id` 填写率低且错误率高（新片尤其），
+     *    一旦锚点 ID 存在，所有「ID 不等」的源被整批踢掉，连片名正确的也不放过。
+     *  - v2.9.29 的 [titlesLookSame]（2 字标题严格相等）比 22 版的「包含+长度比」
+     *    更严，2 字短名剧会漏源。
+     *  - 回退后源列表恢复 22 版的宽判定；防串剧职责由三处保留的闸门承担：
+     *    投票池 tier2 仍用 [titlesLookSame]、锚点先自证再落点、5B 末端 hero 自证。
+     *  - **唯一保留的 v2.9.24 补丁**（B 方案，用户认可）：短方 ≤ 2 字时只认严格相等，
+     *    挡住「九门 ⊂ 老九门」这一类现场炸过的串片；≥3 字标题不受影响。
+     *  - [anchorDoubanId] 参数保留（调用方签名不动），本函数不再读取它。
      */
     fun matchesHistory(
         result: SearchResult,
         title: String,
         year: String,
-        /** 入口 source+id 直取到的豆瓣 ID；为空则退化为纯标题规则。 */
-        anchorDoubanId: String? = null,
+        /** v2.9.31 起不再参与判定，仅为调用方签名兼容保留。 */
+        @Suppress("UNUSED_PARAMETER") anchorDoubanId: String? = null,
     ): Boolean {
-        val resultDoubanId = result.doubanId?.toString()?.takeIf { it.isNotBlank() && it != "0" }
-        val anchor = anchorDoubanId?.takeIf { it.isNotBlank() && it != "0" }
-        // 双方都带豆瓣 ID：ID 就是身份，不必再看标题与年份（采集站命名差异不该影响判断）。
-        if (anchor != null && resultDoubanId != null) return resultDoubanId == anchor
+        // ===== v2.9.31：判定体逐字回退 v2.9.22（851931d），仅保留一条 v2.9.24 补丁 =====
         if (!yearsCompatible(result.year, year)) return false
-        return titlesLookSame(result.title, title)
+        val a = normalizeTitleForMatch(result.title)
+        val b = normalizeTitleForMatch(title)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (titlesMatch(result.title, title)) return true
+
+        val shorter = if (a.length <= b.length) a else b
+        val longer = if (a.length <= b.length) b else a
+        // B 方案补丁（保留自 v2.9.24，用户认可）：短方 ≤ 2 字时只认严格相等。
+        // 「九门」(2) ⊂ 「老九门」(3) 比值 20>=18 会通过下方包含规则 —— 这是
+        // 2026-12 现场炸过的串片案例，2 字标题没有省略前后缀的空间。
+        // ≥3 字标题完全按 22 版规则走，源量与 22 版一致。
+        if (shorter.length <= 2) return false
+        if (longer.contains(shorter) && shorter.length * 10 >= longer.length * 6) return true
+
+        val segsA = splitTitleSegments(a)
+        val segsB = splitTitleSegments(b)
+        val common = segsA.intersect(segsB).size
+        val subset = segsA.containsAll(segsB) || segsB.containsAll(segsA)
+        return subset && common >= 2
     }
 
     /**
      * 纯标题的「同一部片」判据：不含年份、不含 doubanId，只回答「这两个片名是不是同一部」。
      *
-     * [matchesHistory] 的标题部分统一走本函数；v2.9.29 起**锚点自证**（用入口 source+id
-     * 直取返回的 `vod_name` 反验入口标题）也用它 —— 两处必须是同一口径，否则「源列表拦住、
-     * 锚点放行」会在末端叠出一张错海报。
+     * v2.9.31 起 [matchesHistory] 已回退 22 版宽判定、不再走本函数；
+     * 本函数继续服务于**身份判定**两处：投票池 tier2（DetailSourceResolver）与
+     * 锚点自证（DetailScreen）—— 这两处是防串剧的闸门，不随源列表一起放宽。
      *
-     * 分级（与 [matchesHistory] 完全一致）：
+     * 分级（比 22 版源列表判定更严）：
      *  1. 归一化后严格相等（含「第一季」等价）；
      *  2. 互相包含且短方长度 >= 3、长度比 >= 0.6；
      *  3. 分隔符切段后一方是另一方的子集且共同段 >= 2。
