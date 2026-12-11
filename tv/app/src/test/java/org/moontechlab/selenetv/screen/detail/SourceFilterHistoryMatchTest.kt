@@ -265,4 +265,70 @@ class SourceFilterHistoryMatchTest {
             )
         )
     }
+
+    // ===== v2.9.33：分类入口（剧集/电影/动漫/综艺 → Douban 入口）对齐宽判定 =====
+    // 实锤：剧集分类点开《云初令》只剩 2 源 —— 9 站里红牛/金鹰/光速/豪华/最大新
+    // 五站 vod_douban_id 填 0（占位），longOrNull 把 0 当真 ID，matchesContent
+    // 里 "0" != "37069655" 走 else false 整批踢。解析层归一 + null 分支改宽判定。
+
+    private fun doubanResult(title: String, year: String, doubanId: Long?) = result(title, year, doubanId)
+
+    @Test
+    fun `分类入口 - 站方未填ID按宽判定命中`() {
+        // 解析层把 vod_douban_id=0 归一为 null 后，条目走 matchesHistory 宽判定：
+        // 云初令(2026) + 锚 云初令(2026) → 严格相等命中。
+        assertTrue(
+            SourceFilter.matchesContent(
+                doubanResult("云初令", "2026", null),
+                "37069655", "云初令", "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `分类入口 - 豆瓣命名鸿沟宽判定命中`() {
+        // 豆瓣《盗墓笔记之怒海潜沙&秦岭神树》vs 站上《怒海潜沙&秦岭神树》：
+        // 旧 null 分支严格相等 → 0 源（历史入口 v2.9.10 炸过的同一现场），
+        // 宽判定互相包含（比值 9/14 >= 0.6）→ 命中。
+        assertTrue(
+            SourceFilter.matchesContent(
+                doubanResult("怒海潜沙&秦岭神树", "2019", null),
+                "30189123", "盗墓笔记之怒海潜沙&秦岭神树", "2019",
+            )
+        )
+    }
+
+    @Test
+    fun `分类入口 - 真ID相等强命中`() {
+        // u酷88/非凡/魔都/360 填了 37069655 → ID 强命中，标题宽松校验过。
+        assertTrue(
+            SourceFilter.matchesContent(
+                doubanResult("云初令", "2026", 37069655),
+                "37069655", "云初令", "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `分类入口 - 错误ID仍拒绝`() {
+        // 站方错填 ID（扫黑风暴错配龙餐馆类）→ ID 不等 + 标题/年份全不符 → 拒。
+        assertFalse(
+            SourceFilter.matchesContent(
+                doubanResult("老九门2016", "2016", 222L),
+                "37069655", "九门", "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `分类入口 - 宽判定反例仍拒绝`() {
+        // null 分支走宽判定后，2 字补丁/年份闸门依然生效：
+        // 站方未填 ID 的《老九门》不得借宽判定混进《九门》。
+        assertFalse(
+            SourceFilter.matchesContent(
+                doubanResult("老九门", "", null),
+                "37069655", "九门", "2026",
+            )
+        )
+    }
 }

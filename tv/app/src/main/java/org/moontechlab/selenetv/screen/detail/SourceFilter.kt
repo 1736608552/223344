@@ -7,8 +7,10 @@ import org.moontechlab.selenetv.model.titlesMatch
 /**
  * 详情页源筛选规则：
  * 1. 强匹配：result.doubanId == route.doubanId
- * 2. 弱匹配兜底：result 没带 doubanId 时，看 title 与 year
+ * 2. 弱匹配兜底：result 没带 doubanId 时，v2.9.33 起与历史入口同口径走 [matchesHistory] 宽判定
+ *    （此前是标题严格相等 + 年份兼容；分类入口锚标题来自豆瓣，严格相等会被命名鸿沟踢成 0 源）
  * 3. 明确不匹配：result 带 doubanId 但与 route 不等 → 拒绝
+ *    （解析层已把采集站占位值 vod_douban_id=0 归一为 null，不会再误入此分支）
  */
 object SourceFilter {
     fun yearsCompatible(yA: String, yB: String): Boolean {
@@ -37,14 +39,18 @@ object SourceFilter {
         return when {
             resultDoubanId == doubanId -> {
                 // 双重保险：doubanId 一致时仍需做标题宽松校验，防止采集站误填豆瓣 ID 导致串片（如把扫黑风暴错配给龙餐馆）
-                titlesMatch(result.title, title) || 
-                title.contains(result.title) || 
+                titlesMatch(result.title, title) ||
+                title.contains(result.title) ||
                 result.title.contains(title)
             }
             resultDoubanId == null -> {
-                val titleOk = titlesMatch(result.title, title)
-                val yearOk = yearsCompatible(result.year, year)
-                titleOk && yearOk
+                // v2.9.33：对齐历史入口的宽判定（此前是 titlesMatch 严格相等 + yearsCompatible）。
+                // 分类入口（剧集/电影/动漫/综艺 → DetailEntry.Douban）的锚标题同样来自豆瓣，
+                // 「豆瓣命名 vs 采集站命名」的鸿沟与入口无关 —— 豆瓣《盗墓笔记之怒海潜沙&秦岭神树》
+                // vs 站上《怒海潜沙&秦岭神树》严格相等会把这类剧整批踢成 0 源（历史入口
+                // v2.9.10 炸过的同一现场）。宽判定自带年份闸门 + 2 字补丁 + 补丁 A/B
+                // （20 站真实数据审计三组零串剧），比旧的严格相等只宽不松错。
+                matchesHistory(result, title, year)
             }
             else -> false
         }

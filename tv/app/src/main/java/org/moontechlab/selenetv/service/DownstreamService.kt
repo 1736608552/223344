@@ -434,7 +434,11 @@ object DownstreamService {
             year = year,
             desc = cleanHtmlTags(item["vod_content"]?.jsonPrimitive?.contentOrNull),
             typeName = item["type_name"]?.jsonPrimitive?.contentOrNull,
-            doubanId = item["vod_douban_id"]?.jsonPrimitive?.longOrNull
+            // v2.9.33：采集站用 vod_douban_id=0 表示「未填写」，此前 longOrNull 把 0
+            // 当成真实 ID 存入，matchesContent 里 "0" != 锚 ID → else false 整批踢掉
+            // （实锤：剧集分类点开《云初令》只剩 2 源 —— 9 站里 5 站填 0 全被踢；
+            // 顺带污染投票池 tier2 的 doubanIds 多数表决）。归一为 null 走标题判定。
+            doubanId = item["vod_douban_id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 }
         )
     }
 
