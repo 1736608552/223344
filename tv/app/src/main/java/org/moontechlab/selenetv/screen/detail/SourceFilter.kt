@@ -16,7 +16,15 @@ object SourceFilter {
         val b = yB.trim()
         if (a.isEmpty() || a.equals("unknown", ignoreCase = true) || a == "未知") return true
         if (b.isEmpty() || b.equals("unknown", ignoreCase = true) || b == "未知") return true
-        return a == b
+        // v2.9.32 补丁 A（实机取证：魔都源《庆余年第一季》vod_year="2019–"）：
+        // 采集中标记连载会用「2019–」「2019-」「2019-2024」等带尾缀写法，
+        // 旧版整串严格相等把这些源全拒。取**首个 4 位数字**比较：
+        //  - 「2019–」vs「2019」→ 命中（开播年一致，就是同一部）
+        //  - 「2019-2024」vs「2019」→ 命中（区间写法主年份是开播年）
+        //  - 「2019」vs「2024」→ 仍然拒绝（闸门不放松）
+        val na = Regex("\\d{4}").find(a)?.value ?: a
+        val nb = Regex("\\d{4}").find(b)?.value ?: b
+        return na == nb
     }
 
     fun matchesContent(
@@ -88,6 +96,14 @@ object SourceFilter {
      *  - **唯一保留的 v2.9.24 补丁**（B 方案，用户认可）：短方 ≤ 2 字时只认严格相等，
      *    挡住「九门 ⊂ 老九门」这一类现场炸过的串片；≥3 字标题不受影响。
      *  - [anchorDoubanId] 参数保留（调用方签名不动），本函数不再读取它。
+     *
+     * v2.9.32（21 条订阅源实测审计后追加两条窄补丁，均针对实测漏源实锤）：
+     *  - 补丁 A（[yearsCompatible]）：年份取首个 4 位数字比较，修
+     *    「2019–」连载尾缀被严格相等拒掉的漏源（魔都《庆余年第一季》实锤）。
+     *  - 补丁 B（本函数）：「长方 == 短方 + 锚年」精确拼接且条目年份与锚年一致
+     *    时放行，修「九门(2026)」/「九门2026」写法分裂漏源（红牛/金鹰/光速/
+     *    豪华/非凡 5 站实锤）。注：22 版与 v2.9.29 对这种写法同样拒绝，
+     *    这是历史共同行为，非 v2.9.31 回退引入。
      */
     fun matchesHistory(
         result: SearchResult,
@@ -105,6 +121,17 @@ object SourceFilter {
 
         val shorter = if (a.length <= b.length) a else b
         val longer = if (a.length <= b.length) b else a
+        // v2.9.32 补丁 B（实机取证：红牛/金鹰/光速/豪华/非凡把《九门》写成
+        // 「九门(2026)」「九门2026」，归一化去括号后就是「九门」+ 锚年拼接）：
+        // 窄等价规则 —— 仅当「长方 == 短方 + 锚年」**精确拼接**且条目年份与
+        // 锚年一致（均取 4 位数字）时放行。三重保险：
+        //  - 拼接内容必须是锚年本身，「斗罗大陆2」这类真名带数字的不满足拼接等式；
+        //  - 条目年份为空时**不放行**（防止空年份钻空子，yearDigits 为 null）；
+        //  - 条目年份与锚年不同时开头 yearsCompatible 已拒（老九门2016 等实锤）。
+        // 放在 2 字补丁之前：2 字剧名正是这种写法的重灾区。
+        val anchorYear = Regex("\\d{4}").find(year.trim())?.value
+        val resultYear = Regex("\\d{4}").find(result.year.trim())?.value
+        if (anchorYear != null && anchorYear == resultYear && longer == shorter + anchorYear) return true
         // B 方案补丁（保留自 v2.9.24，用户认可）：短方 ≤ 2 字时只认严格相等。
         // 「九门」(2) ⊂ 「老九门」(3) 比值 20>=18 会通过下方包含规则 —— 这是
         // 2026-12 现场炸过的串片案例，2 字标题没有省略前后缀的空间。

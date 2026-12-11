@@ -170,4 +170,99 @@ class SourceFilterHistoryMatchTest {
             )
         )
     }
+
+    // ===== v2.9.32：21 条订阅源实测审计后的两条窄补丁 =====
+    // 审计脚本对 20 站真实 API 数据逐条回放判定体，取证见
+    // 云初令 9/9 全命中、庆余年 7/8、九门 3/9，三组零串剧。
+
+    @Test
+    fun `补丁A - 连载年份尾缀与开播年等价`() {
+        // 实锤：魔都源《庆余年第一季》vod_year="2019–"（连载标记），
+        // 旧版整串严格相等直接拒 —— 标题全对、就差一个破折号。
+        assertTrue(
+            SourceFilter.matchesHistory(
+                result("庆余年第一季", "2019–"),
+                "庆余年",
+                "2019",
+            )
+        )
+    }
+
+    @Test
+    fun `补丁A - 年份区间取开播年比较`() {
+        // 「2019-2024」区间写法主年份是开播年 2019。
+        assertTrue(
+            SourceFilter.matchesHistory(
+                result("怒海潜沙&秦岭神树", "2019-2024"),
+                "盗墓笔记之怒海潜沙&秦岭神树",
+                "2019",
+            )
+        )
+        // 反向：锚 2024 时区间开播年 2019 不相等，仍然拒绝。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("怒海潜沙&秦岭神树", "2019-2024"),
+                "盗墓笔记之怒海潜沙&秦岭神树",
+                "2024",
+            )
+        )
+    }
+
+    @Test
+    fun `补丁B - 标题拼接锚年写法命中 九门2026`() {
+        // 实锤：红牛/金鹰/光速/豪华写成「九门(2026)」（归一化去括号后
+        // 就是「九门」+「2026」拼接），非凡写成裸「九门2026」。
+        // 条件三重：拼接精确等式 + 条目年份 4 位 + 与锚年一致。
+        assertTrue(
+            SourceFilter.matchesHistory(
+                result("九门(2026)", "2026"),
+                "九门",
+                "2026",
+            )
+        )
+        assertTrue(
+            SourceFilter.matchesHistory(
+                result("九门2026", "2026"),
+                "九门",
+                "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `补丁B反例 - 条目年份为空不得借拼接放行`() {
+        // 空年份时 resultYear 为 null，拼接等价不成立 → 2 字补丁继续兜底。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("九门2026", ""),
+                "九门",
+                "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `补丁B反例 - 同名不同年仍拒绝`() {
+        // 实锤：360/u酷88/非凡/魔都/豪华都有《九门》(2021)——真实存在的
+        // 另一部同名剧。年份 2021 ≠ 锚年 2026，yearsCompatible 直接拒。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("九门(2021)", "2021"),
+                "九门",
+                "2026",
+            )
+        )
+    }
+
+    @Test
+    fun `补丁B反例 - 真名带数字不满足拼接等式`() {
+        // 「老九门」≠「九门」+「2026」，拼接等式不成立，年份空时 2 字补丁拒绝。
+        assertFalse(
+            SourceFilter.matchesHistory(
+                result("老九门", ""),
+                "九门",
+                "2026",
+            )
+        )
+    }
 }
