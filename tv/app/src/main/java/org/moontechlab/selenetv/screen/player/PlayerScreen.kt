@@ -39,6 +39,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -338,6 +339,11 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
     // v2.7.98: 「播完弹出下一季/推荐海报」整套状态与预拉取已删除（用户要求去掉该浮层）。
     var playEpisodeJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var dramaAutoRetryCount by remember { mutableIntStateOf(0) }
+
+    // v2.9.36 播放失败自动换源：记录本会话失败过的源 key，自动切换时跳过，防止两个坏源来回死循环。
+    // 会话级：进播放页重建，离开页面丢弃。手动测速（面板「优选测速」）重排 sources 后，
+    // 自动换源顺序即为速度序——「最快的源优先」由测速排序供给，这里只消费顺序。
+    val failedSourceKeys = remember { mutableStateListOf<String>() }
 
     // 载入指定集；startMs 为续播位置（切集默认 0，进入时用 launch.startPositionMs）
     fun playEpisode(index: Int, startMs: Long) {
@@ -901,7 +907,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
         dramaAutoRetryCount = 0
     }
 
-    // 播放出错：短剧原地自愈重试，普通源唤出换源面板
+    // 播放出错：短剧原地自愈重试（v2.7.94 契约，不动），普通源自动换源
     LaunchedEffect(controller, controller.error) {
         val err = controller.error
         if (err != null) {
@@ -915,6 +921,47 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
                 playEpisode(currentEpisode, 0)
                 return@LaunchedEffect
             }
+            if (isShort) {
+                // 短剧自愈次数用尽：维持原有弹面板行为
+                controlsVisible = true
+                panelTab = PanelTab.Sources
+                panelOpen = true
+                return@LaunchedEffect
+            }
+            // v2.9.36 普通源自动换源（用户要求「第一个源没资源就第二个第三个直到找到」）：
+            // 记下失败源，按 sources 顺序找下一个没失败过的源自动切（手动优选测速后
+            // 即为速度序，未测速时为订阅序）；优先选还能看到当前这一集的源，
+            // 全部源都试过仍失败才弹换源面板交给用户手动选。短剧不进此分支。
+            failedSourceKeys.add(currentSourceKey)
+            val candidates = sources.filter { s ->
+                val k = sourceKey(s)
+                s.episodes.isNotEmpty && k != currentSourceKey && !failedSourceKeys.contains(k)
+            }
+            val next = candidates.firstOrNull { currentEpisode <= it.episodes.lastIndex } ?: candidates.firstOrNull()
+            if (next != null) {
+                android.util.Log.w("PlayerScreen", "普通源播放失败 [$err]，自动换源 → ${next.sourceName}（已失败 ${failedSourceKeys.size} 个）")
+                val oldSrc = launch.sources.firstOrNull { sourceKey(it) == currentSourceKey } ?: launch.selectedSource
+                // 与 onPickSource 一致：切源删除旧源记录，避免同一内容残留多条续看
+                oldSrc?.let { old ->
+                    scope.launch {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                org.moontechlab.selenetv.data.Repositories.userData().deletePlayRecord(old.source, old.id)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+                controller.clearError()
+                val newEpisode = currentEpisode.coerceIn(0, next.episodes.lastIndex)
+                val carriedMs = controller.positionMs
+                val startMs = if (newEpisode == currentEpisode) carriedMs else 0L
+                currentSourceKey = sourceKey(next)
+                currentEpisode = newEpisode
+                org.moontechlab.selenetv.ui.MoonToast.show("此源播放失败，已自动切换到「${next.sourceName}」")
+                playEpisode(newEpisode, startMs)
+                return@LaunchedEffect
+            }
+            // 没有可自动切换的源 → 原行为：弹换源面板
             controlsVisible = true
             panelTab = PanelTab.Sources
             panelOpen = true
