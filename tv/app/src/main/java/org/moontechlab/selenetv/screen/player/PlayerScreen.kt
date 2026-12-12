@@ -935,7 +935,7 @@ fun PlayerScreen(launch: PlayerLaunch, onExit: () -> Unit, modifier: Modifier = 
             failedSourceKeys.add(currentSourceKey)
             val candidates = sources.filter { s ->
                 val k = sourceKey(s)
-                s.episodes.isNotEmpty && k != currentSourceKey && !failedSourceKeys.contains(k)
+                s.episodes.isNotEmpty() && k != currentSourceKey && !failedSourceKeys.contains(k)
             }
             val next = candidates.firstOrNull { currentEpisode <= it.episodes.lastIndex } ?: candidates.firstOrNull()
             if (next != null) {
