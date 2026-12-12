@@ -439,6 +439,45 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         // 统一按 source+id 去重：SearchAggregate 快照与 History 回退未经搜索流的去重，
         // 同一源可能重复出现；distinctBy 幂等，对已去重的搜索结果无副作用。
         state = state.copy(sources = displayed.distinctBy { sourceKey(it) })
+
+        // v2.9.35：剧集更新后，「继续观看」卡集数自动跟上。
+        //   记录里的 totalEpisodes 是播放时的快照（昨天播时全 9 集，今天源已更新到 11 集），
+        //   继续观看卡显示 index/totalEpisodes（VideoCard），只要不重新播放就永远停在旧值。
+        //   搜索完成时 rawResults 里已接受源的最新集数已齐：对每条记录在同片结果里取
+        //   最大集数，源更新了就静默回写存储。只刷 totalEpisodes，index/进度/saveTime
+        //   全不动 —— 续播位置与首页排序都不变。返回首页时 homeRefreshKey++ 重载
+        //   记录即显示新值（HomeTab 静默原地刷新，不切骨架屏）。
+        //   判「同一部片」两道闸（防同名不同剧把集数刷错）：
+        //   ① 同源同 vod_name —— 最强标识，rec.searchTitle 本就是播放时该源的 vod_name；
+        //   ② hero 标题宽匹配 + 年份兼容 —— 跨源同名剧兜底，九门(2021) vs 九门(2026)
+        //      这类同名不同剧被年份闸门拦下（同 matchesHistory 口径）。
+        if (rawResults.isNotEmpty() && state.playRecords.isNotEmpty()) {
+            val refreshed = state.playRecords.values.mapNotNull { rec ->
+                val fresh = rawResults
+                    .filter { sr ->
+                        (sr.source == rec.source && sr.title.trim() == rec.searchTitle.trim()) ||
+                            (SourceFilter.titlesLookSame(sr.title, rec.title) &&
+                                SourceFilter.yearsCompatible(sr.year, rec.year))
+                    }
+                    .maxOfOrNull { it.episodes.size } ?: return@mapNotNull null
+                if (fresh > rec.totalEpisodes) rec.copy(totalEpisodes = fresh) else null
+            }
+            if (refreshed.isNotEmpty()) {
+                val byKey = state.playRecords.toMutableMap()
+                refreshed.forEach { rec -> byKey["${rec.source}+${rec.id}"] = rec }
+                state = state.copy(playRecords = byKey)
+                Log.d("DetailRefresh", "剧集更新回写：${refreshed.map { "${it.title}→${it.totalEpisodes}集" }}")
+                scope.launch(Dispatchers.IO) {
+                    refreshed.forEach { rec ->
+                        try {
+                            Repositories.userData().savePlayRecord(rec)
+                        } catch (e: Exception) {
+                            Log.w("DetailRefresh", "集数回写失败 source=${rec.source} id=${rec.id}: ${e.message}")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 3) 拉豆瓣详情（Douban 入口）
