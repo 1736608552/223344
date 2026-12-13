@@ -114,18 +114,18 @@ class ImageHttpChannel(
                 if (now < exp && addrs.isNotEmpty()) return addrs
             }
 
-            val resolved = runCatching {
+            val resolved = runCatching<List<InetAddress>> {
                 val req = Request.Builder()
                     .url("$endpoint?name=$hostname&type=A")
                     .header("Accept", "application/dns-json")
                     .get()
                     .build()
                 bootstrapClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
+                    if (!resp.isSuccessful) return@use emptyList<InetAddress>()
                     val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) return@use emptyList()
-                    val answers = JSONObject(body).optJSONArray("Answer") ?: return@use emptyList()
-                    buildList {
+                    if (body.isBlank()) return@use emptyList<InetAddress>()
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
+                    buildList<InetAddress> {
                         for (i in 0 until answers.length()) {
                             val item = answers.optJSONObject(i) ?: continue
                             if (item.optInt("type") == 1) {

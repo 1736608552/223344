@@ -4,6 +4,7 @@ import android.util.Log
 import org.moontechlab.selenetv.model.LiveChannel
 import org.moontechlab.selenetv.model.LiveChannelGroup
 import org.moontechlab.selenetv.model.LiveSource
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
 /**
