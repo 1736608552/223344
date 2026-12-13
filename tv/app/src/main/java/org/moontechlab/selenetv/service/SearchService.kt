@@ -62,7 +62,14 @@ object SearchService {
     //   只让后到的源能追加进来。
     private const val SEARCH_TIMEOUT_MS = 25_000L
     private const val SINGLE_SOURCE_TIMEOUT_MS = 12_000L
-    private const val SSE_CONNECT_TIMEOUT_MS = 6000
+    // v2.9.41：单次建连 4s。健康时 TCP+TLS 只要 0.24+0.49s，4s 足够；
+    //   黑洞时（实测最长 91s 无响应）4s 就放弃换新连接，比死等 6s 再降级划算。
+    private const val SSE_CONNECT_TIMEOUT_MS = 4000
+    // v2.9.41：服务端建连重试次数。
+    //   国内直连 Vercel 是间歇性黑洞（20 次采样挂 1 次），**换一条新连接往往就好了**，
+    //   所以连接层失败必须优先重连，而不是降级本地直连 —— 国内直连 21 个源只有
+    //   6 个能建连，降级等于「又慢又少」。
+    private const val SSE_CONNECT_ATTEMPTS = 3
 
     // ★ v2.9.17：短剧单独计时，不再和采集源共用同一个 8s 总预算。
     //
@@ -424,7 +431,13 @@ object SearchService {
      * 服务端聚合搜索（SSE 流式）
      * 命中条件由调用方在 startSearch 中读 SearchOrigin 决定
      */
-    private suspend fun serverAggregatedSearch(query: String) = withContext(Dispatchers.IO) {
+    private suspend fun serverAggregatedSearch(
+        query: String,
+        /** v2.9.41：第几次建连尝试（1 起）。连不上服务端时换新连接重试，不降级本地。 */
+        attempt: Int = 1,
+        /** v2.9.41：重试时短剧那一路已经跑过，不重复请求红果接口。 */
+        skipShortDrama: Boolean = false,
+    ) = withContext(Dispatchers.IO) {
         // ★ v2.9.17：服务端聚合搜索（SSE）过去**完全没有短剧这一路** ——
         //   而 `defaultSearchOrigin()` 的逻辑是「配了服务器地址就默认走服务端聚合」，
         //   于是绝大多数联网 TV 用户的搜索结果里永远没有「精品短剧」。
@@ -432,8 +445,12 @@ object SearchService {
         //   红果短剧本来就是直连官方接口、不经过服务端聚合，所以这里单独并发补一路。
         //   进度由服务端 SSE 报（totalSources 也只算采集源），短剧只补结果，
         //   reportProgress=false 避免把进度条写成 1/0。
-        val shortDramaJob = launch {
-            searchShortDramaResource(query, reportProgress = false)
+        val shortDramaJob: Job = if (skipShortDrama) {
+            // 重试路径：短剧已出过结果。用一个立刻完成的空协程顶位，
+            // join() 立刻返回、cancel() 无副作用（不要用 Job()，它不一定立即完成）。
+            launch { }
+        } else {
+            launch { searchShortDramaResource(query, reportProgress = false) }
         }
         var call: Call? = null
         var fallbackJob: Job? = null
@@ -468,10 +485,20 @@ object SearchService {
                     return@withContext
                 }
                 if (code < 200 || code >= 300) {
-                    // v2.9.40：服务端聚合不可用时降级 TV 直连，而不是原地报错收工。
                     withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
+                    // v2.9.41：5xx / 429 是服务端「暂时不可用」（Vercel 边缘限流或回源失败），
+                    //   重连往往就好，不当成永久性故障降级本地。
+                    if ((code >= 500 || code == 429) && attempt < SSE_CONNECT_ATTEMPTS) {
+                        Log.w(TAG, "服务端聚合返回 $code，第 $attempt/${SSE_CONNECT_ATTEMPTS} 次，换新连接重试")
+                        shortDramaJob.cancel()
+                        delay(500L * attempt)
+                        serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                        return@withContext
+                    }
+                    // 4xx（除 429）/ 重试用尽 → 服务端明确拒绝或持续故障，降级直连并告知
                     Log.w(TAG, "服务端聚合不可用 (code=$code)，降级 TV 直连搜索")
                     shortDramaJob.cancel()
+                    _eventFlow.emit(SearchEvent.Error("服务端搜索不可用（HTTP $code），已改用直连，结果可能较少"))
                     localSearch(query, skipShortDrama = true)
                     return@withContext
                 }
@@ -594,17 +621,43 @@ object SearchService {
             throw e
         } catch (e: Exception) {
             if (_fellBackToLocal) {
-                // 首源兜底自己 cancel 的 SSE：不报错、不等短剧，立刻在主协程里跑本地直连
-                Log.w(TAG, "首源兜底接管（SSE 已取消：${e.message}），改走本地直连搜索")
+                // 首源兜底自己 cancel 的 SSE：不是真错误。
+                //   v2.9.41：不再直接甩给本地直连 —— 先换新连接重试服务端；
+                //   3 次都拿不到结果才降级（并明确告知用户结果会少）。
+                Log.w(TAG, "首源兜底触发（SSE 已取消：${e.message}）")
                 shortDramaJob.cancel()
-                localSearch(query, skipShortDrama = true)
+                if (attempt < SSE_CONNECT_ATTEMPTS) {
+                    _fellBackToLocal = false
+                    delay(400L * attempt)
+                    serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                } else {
+                    _eventFlow.emit(SearchEvent.Error("服务端聚合不稳定（${SSE_CONNECT_ATTEMPTS} 次无结果），已改用直连，结果可能较少"))
+                    shortDramaJob.cancel()
+                    localSearch(query, skipShortDrama = true)
+                }
                 return@withContext
             }
             withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-            // v2.9.40：连接超时 / 服务端不可达 / SSE 中断 —— 一律降级 TV 直连，
-            //   旧行为是直接 emit Error 收工，用户看到的就是「转圈很久，最后一个源都没有」。
-            Log.w(TAG, "服务端聚合异常（${e.message}），降级 TV 直连搜索")
+
+            // v2.9.41：服务端**连接层**失败（超时 / 不可达 / 流中断）→ 换新连接重试。
+            //
+            //   这正回答了「不是走服务器搜索吗，和本地有啥关系」：
+            //   v2.9.40 里连接一失败就 localSearch()，而国内直连 21 个采集源
+            //   只有 6 个能建连（实测 glgl/1ljx/hongniuzy2/jyzyapi/guangsuapi/hhzyapi），
+            //   所以「降级」实际是「把还能用的服务端搜索换成残废的本地搜索」。
+            //   现在改为重连：Vercel 那条路是间歇性黑洞，换条连接常常就通了。
+            if (attempt < SSE_CONNECT_ATTEMPTS) {
+                Log.w(TAG, "服务端 SSE 第 $attempt/$SSE_CONNECT_ATTEMPTS 次建连/读取失败（${e.message}），换新连接重试")
+                shortDramaJob.cancel()
+                delay(400L * attempt)
+                serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                return@withContext
+            }
+
+            // 3 次都失败：才降级本地直连，并明确告知（本地直连在国内源很少）
+            Log.w(TAG, "服务端聚合连 $SSE_CONNECT_ATTEMPTS 次均失败（${e.message}），降级直连搜索")
             shortDramaJob.cancel()
+            _eventFlow.emit(SearchEvent.Error("服务端连接失败，已改用直连搜索，结果可能较少"))
             localSearch(query, skipShortDrama = true)
         } finally {
             try { fallbackJob?.cancel() } catch (_: Exception) {}
