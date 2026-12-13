@@ -66,6 +66,8 @@ class UserDataService {
   //   (用户反馈 "重复了吧"). 删 [v2.1.46 _githubProxyDomainKey] 独立
   //   字段, GitHub 路由直接读 [_tmdbProxyDomainKey].
   static const String _tmdbProxyDomainKey = 'tmdb_proxy_domain';
+  /// v2.9.44: 采集源 CF 反代加速开关（/cms/{key} 路由）。默认开启。
+  static const String _cmsProxyEnabledKey = 'cms_proxy_enabled';
 
   // 内存缓存
   static bool? _isLocalModeCache;
@@ -916,6 +918,18 @@ class UserDataService {
     return _tmdbProxyDomainCache ?? '';
   }
 
+  /// v2.9.44: 采集源 CF 反代加速开关 (/cms/{key})。默认 true。
+  /// 关闭后直连搜索完全走原始采集源地址（v2.9.43 及以前行为）。
+  static bool getCmsProxyEnabledSync() => _cmsProxyEnabledCache;
+
+  static bool _cmsProxyEnabledCache = true;
+
+  static Future<void> saveCmsProxyEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_cmsProxyEnabledKey, enabled);
+    _cmsProxyEnabledCache = enabled;
+  }
+
   /// 异步读 TMDB 代理 URL. 空串 = 没配.
   static Future<String> getTmdbProxyDomain() async {
     if (_tmdbProxyDomainCache != null) return _tmdbProxyDomainCache!;
@@ -1622,6 +1636,11 @@ class UserDataService {
     if (_tmdbProxyDomainCache == null) {
       final prefs = await SharedPreferences.getInstance();
       _tmdbProxyDomainCache = prefs.getString(_tmdbProxyDomainKey) ?? '';
+    }
+    // v2.9.44: 采集源 CF 反代开关, 给 DownstreamService 同步读
+    {
+      final prefs = await SharedPreferences.getInstance();
+      _cmsProxyEnabledCache = prefs.getBool(_cmsProxyEnabledKey) ?? true;
     }
     // v2.5.29: 缓存短剧 + GitHub 数据源选择项, 跟 TMDB warmup 平行
     if (_shortDramaDataSourceCache == null) {

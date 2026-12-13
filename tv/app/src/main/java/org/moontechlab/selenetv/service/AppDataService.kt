@@ -736,6 +736,7 @@ object AppDataService {
     // ==================== 统一加速与代理 Worker 配置 ====================
     private const val KEY_WORKER_PROXY_URL = "worker_proxy_url"
     private const val KEY_TMDB_PROXY_ENABLED = "tmdb_proxy_enabled"
+    private const val KEY_CMS_PROXY_ENABLED = "cms_proxy_enabled"
     private const val KEY_BANGUMI_PROXY_ENABLED = "bangumi_proxy_enabled"
     private const val KEY_GITHUB_PROXY_ENABLED = "github_proxy_enabled"
 
@@ -776,6 +777,18 @@ object AppDataService {
 
     suspend fun setTmdbProxyEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
         prefs.edit().putBoolean(KEY_TMDB_PROXY_ENABLED, enabled).apply()
+    }
+
+    /**
+     * 采集源 CF 反代加速开关（设置 → 网络加速 → 采集源代理加速）。
+     * 开启时直连搜索会把被墙采集源的 API 地址重写为 Worker /cms/{key} 反代；
+     * 关闭时完全走原始直连地址（v2.9.43 及以前的行为）。默认开启。
+     */
+    fun isCmsProxyEnabledSync(): Boolean =
+        prefs.getBoolean(KEY_CMS_PROXY_ENABLED, true)
+
+    suspend fun setCmsProxyEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_CMS_PROXY_ENABLED, enabled).apply()
     }
 
     fun isBangumiProxyEnabledSync(): Boolean =

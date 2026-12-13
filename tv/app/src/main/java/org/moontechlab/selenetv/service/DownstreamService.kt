@@ -177,6 +177,7 @@ object DownstreamService {
      * {worker}/cms/{key}/...；未配置 Worker 或域名不在名单时原样返回（行为不变）。
      */
     fun rewriteWithCmsProxy(api: String): String {
+        if (!AppDataService.isCmsProxyEnabledSync()) return api // 用户关闭开关：完全走原直连
         val worker = AppDataService.getWorkerProxyUrlSync().trim().trimEnd('/')
         if (worker.isEmpty() || worker.contains("127.0.0.1") || worker.contains("localhost")) return api
         if (api.contains("/cms/")) return api // 已是反代 URL，防重复包裹

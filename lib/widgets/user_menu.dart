@@ -88,6 +88,8 @@ class _UserMenuState extends State<UserMenu> {
   //   路由直接复用这个字段, buildGithubApiUrl / buildGithubReleaseAssetUrl
   //   内部用 UserDataService.getTmdbProxyDomainSync() 读.
   String _tmdbProxyDomain = '';
+  // v2.9.44: 采集源 CF 反代加速开关 (/cms/{key}), 默认开启
+  bool _cmsProxyEnabled = true;
 
 
   @override
@@ -168,6 +170,7 @@ class _UserMenuState extends State<UserMenu> {
         _tmdbConfigured = tmdbConfigured;
         _tmdbDataSource = tmdbDataSource;
         _tmdbProxyDomain = tmdbProxyDomain;
+        _cmsProxyEnabled = UserDataService.getCmsProxyEnabledSync();
         _serverUrl = serverUrl;
       });
     }
@@ -2032,6 +2035,37 @@ class _UserMenuState extends State<UserMenu> {
                 iconColor: _tmdbProxyDomain.isEmpty
                     ? const Color(0xFF9ca3af)
                     : const Color(0xFF22C55E),
+              ),
+              _buildDivider(),
+              // v2.9.44: 采集源代理加速开关 — 开启时被墙采集源走 Worker
+              //   /cms/{key} 反代 (只连 CF 边缘); 关闭时完全走原始直连地址.
+              //   配了代理 URL 才有意义, 没配时提示用户先配 URL.
+              _buildOptionSelector(
+                title: '采集源代理加速',
+                currentValue: _cmsProxyEnabled ? '开启' : '关闭',
+                options: const ['开启', '关闭'],
+                onChanged: (value) async {
+                  final next = value == '开启';
+                  if (next && _tmdbProxyDomain.isEmpty) {
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('请先在上方配置代理 URL，否则采集源代理加速不会生效'),
+                        duration: Duration(seconds: 3),
+                      ),
+                    );
+                    return;
+                  }
+                  await UserDataService.saveCmsProxyEnabled(next);
+                  if (!mounted) return;
+                  setState(() {
+                    _cmsProxyEnabled = next;
+                  });
+                },
+                icon: LucideIcons.network,
+                iconColor: _cmsProxyEnabled
+                    ? const Color(0xFF22C55E)
+                    : const Color(0xFF9ca3af),
               ),
             ],
           ),

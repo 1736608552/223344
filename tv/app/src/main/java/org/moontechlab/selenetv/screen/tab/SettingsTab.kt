@@ -165,6 +165,7 @@ fun SettingsTab(
     // 网络加速状态
     var workerProxyUrl by remember { mutableStateOf("") }
     var tmdbProxyEnabled by remember { mutableStateOf(true) }
+    var cmsProxyEnabled by remember { mutableStateOf(true) }
     var bangumiProxyEnabled by remember { mutableStateOf(true) }
     var githubDataSource by remember { mutableStateOf("自动测速优选 (CDN)") }
     var showGithubDataSourceDialog by remember { mutableStateOf(false) }
@@ -245,6 +246,7 @@ fun SettingsTab(
         }
         workerProxyUrl = AppDataService.getWorkerProxyUrlSync()
         tmdbProxyEnabled = AppDataService.isTmdbProxyEnabledSync()
+        cmsProxyEnabled = AppDataService.isCmsProxyEnabledSync()
         bangumiProxyEnabled = AppDataService.isBangumiProxyEnabledSync()
         githubDataSource = AppDataService.getGithubDataSourceDisplayName()
     }
@@ -417,6 +419,15 @@ fun SettingsTab(
                         val next = !tmdbProxyEnabled
                         tmdbProxyEnabled = next
                         coroutineScope.launch { AppDataService.setTmdbProxyEnabled(next) }
+                    }
+                )
+                SettingRow(
+                    label = "采集源代理加速",
+                    value = if (cmsProxyEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !cmsProxyEnabled
+                        cmsProxyEnabled = next
+                        coroutineScope.launch { AppDataService.setCmsProxyEnabled(next) }
                     }
                 )
                 SettingRow(

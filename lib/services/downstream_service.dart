@@ -55,6 +55,7 @@ class DownstreamService {
   /// 配置了 Worker 加速地址且域名命中被墙映射时，重写为 {worker}/cms/{key}/...。
   /// 未配置或不在名单时原样返回（行为不变）。
   static String rewriteWithCmsProxy(String api) {
+    if (!UserDataService.getCmsProxyEnabledSync()) return api; // 开关关闭：完全走原直连
     final worker =
         UserDataService.normalizeProxyDomain(UserDataService.getTmdbProxyDomainSync());
     if (worker.isEmpty || worker.contains('127.0.0.1') || worker.contains('localhost')) {
