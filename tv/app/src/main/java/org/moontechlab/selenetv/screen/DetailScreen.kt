@@ -344,15 +344,25 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                     state = state.copy(sourcesComplete = true)
                     return@LaunchedEffect
                 }
-                // v2.9.34 豆瓣入口：等锚年份结算再开搜（最多 3s）。列表 card_subtitle 常是
-                //   建档年（云初令列表卡 2025），采集站标首播年 2026 → 旧锚让年份闸门把
-                //   未填 ID 的源整批拒掉。详情页本来就在转圈等详情，这里多等 0.5~1s 用户
-                //   无感知，换来锚从首个源到达前就正确——已到的结果无需重过滤。
-                //   超时/详情失败时 anchorYearSettled 也会置位（见豆瓣详情 effect），
-                //   anchorYear 保持 entry.year，行为退回 v2.9.33。
+                // v2.9.40 连接预热：服务端部署在 Vercel，实测一次 TLS 建连要 1.4s，
+                //   而每次搜索都会 cancel 上一个 SSE 调用、连接被丢弃，于是每次首搜
+                //   都要重新握手。进详情页时先打一次源列表接口（4s 封顶、结果进
+                //   ServerSourcesRepository 缓存），既把到服务端的 TCP+TLS 连接预先
+                //   建立并放进 OkHttp 连接池，又顺带把源表缓存好 —— 与豆瓣详情、
+                //   History 直取并发执行，不占用开搜时间。
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        org.moontechlab.selenetv.data.Repositories.sources().getSearchResources()
+                    }.onFailure { Log.d("DetailWarmup", "服务端预热失败：${it.message}") }
+                }
+                // v2.9.34 豆瓣入口：等锚年份结算再开搜。
+                // v2.9.40：上限 3s → 1.5s。电视裸网下豆瓣详情本身就可能拖到 3s 满，
+                //   这 3s 是纯白等（用户看到的「一直在转圈」的前半段）。锚年份只是
+                //   用来卡年份闸门，晚 1.5s 结算还有 Complete 之后的二次过滤兜底，
+                //   不值得让首源晚出 1.5s。
                 if (entry is DetailEntry.Douban) {
-                    withTimeoutOrNull(3_000) { snapshotFlow { anchorYearSettled }.first { it } }
-                        ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（3s），降级用列表年份 ${entry.year} 开搜")
+                    withTimeoutOrNull(1_500) { snapshotFlow { anchorYearSettled }.first { it } }
+                        ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（1.5s），降级用列表年份 ${entry.year} 开搜")
                 }
                 SearchService.eventFlow
                     .onSubscription {

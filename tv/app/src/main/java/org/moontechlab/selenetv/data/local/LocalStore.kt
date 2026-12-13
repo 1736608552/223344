@@ -64,8 +64,13 @@ object LocalStore {
         } else emptyList()
         if (local.isNotEmpty()) return local
         // 本地模式未导入独立订阅时，自动回退使用已同步缓存的服务端源表，防止本地模式搜不出任何片源
-        val backup = prefs.getString(KEY_SERVER_SOURCES_BACKUP, null) ?: return emptyList()
-        return safeDecode("服务端源备份", emptyList()) { json.decodeFromString<List<SearchResource>>(backup) }
+        val backup = prefs.getString(KEY_SERVER_SOURCES_BACKUP, null)
+            ?: return DefaultSources.SEARCH_SOURCES
+        val restored =
+            safeDecode("服务端源备份", emptyList()) { json.decodeFromString<List<SearchResource>>(backup) }
+        // v2.9.40：备份为空 / 解码失败时再用内置默认源表兜底 —— 电视连不上服务端
+        //   （直连兜底路径）时若源表为空，搜索会直接报「没有可用的搜索资源」，整页无源。
+        return if (restored.isNotEmpty()) restored else DefaultSources.SEARCH_SOURCES
     }
 
     fun saveServerSourcesBackup(sources: List<SearchResource>) {

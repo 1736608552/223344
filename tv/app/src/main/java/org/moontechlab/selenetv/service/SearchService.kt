@@ -94,6 +94,14 @@ object SearchService {
     // 服务端聚合搜索的 SSE 调用，stopSearch 时需主动 cancel 才能让阻塞的 readLine 退出
     @Volatile private var _serverCall: Call? = null
 
+    // v2.9.40：服务端聚合首个结果超时兜底。
+    //   电视裸网到 Vercel 的链路差时，SSE 能建连但事件迟迟不来（实测服务端
+    //   本机首源 1.8s，电视上可能 10s+）。2.5s 内一个结果都没回就放弃 SSE
+    //   改走本地直连 —— 不让整页就这么干转。
+    private val FIRST_RESULT_FALLBACK_MS = 2500L
+    @Volatile private var _serverResultsCount = 0
+    @Volatile private var _fellBackToLocal = false
+
     // 事件流
     private val _eventFlow = MutableSharedFlow<SearchEvent>(extraBufferCapacity = 64)
     val eventFlow: SharedFlow<SearchEvent> = _eventFlow.asSharedFlow()
@@ -140,6 +148,8 @@ object SearchService {
         _completedSources.set(0)
         _totalSources = 0
         _sourceErrors.clear()
+        _serverResultsCount = 0
+        _fellBackToLocal = false
 
         val origin = AppDataService.getSearchOriginSync()
         Log.d(TAG, "startSearch query=\"$trimmedQuery\" origin=${origin.key}")
@@ -404,6 +414,7 @@ object SearchService {
             searchShortDramaResource(query, reportProgress = false)
         }
         var call: Call? = null
+        var fallbackJob: Job? = null
         try {
             val baseUrl = AppDataService.getServerUrlSync()
                 ?: throw IllegalStateException("未配置服务器地址")
@@ -445,6 +456,22 @@ object SearchService {
 
                 val body = resp.body ?: throw IOException("服务端返回空响应体")
                 Log.d(TAG, "服务端 SSE 已连接 code=$code url=$url")
+
+                // v2.9.40 首源兜底：连上了但迟迟不出结果 → 2.5s 后放弃 SSE，改本地直连。
+                //   这里**只打断 SSE**（cancel 让阻塞的 readLine 立刻抛异常），
+                //   真正的直连切换在 catch 分支里由主协程执行 —— 否则直连会跑在这个
+                //   fallbackJob 里，被 finally 的 cancel 一起杀掉。
+                fallbackJob = launch {
+                    delay(FIRST_RESULT_FALLBACK_MS)
+                    if (_serverResultsCount == 0 && _completedSources.get() == 0) {
+                        _fellBackToLocal = true
+                        Log.w(
+                            TAG,
+                            "服务端聚合 ${FIRST_RESULT_FALLBACK_MS}ms 内无任何结果，放弃 SSE 改走本地直连",
+                        )
+                        try { call?.cancel() } catch (_: Exception) {}
+                    }
+                }
                 body.charStream().buffered().use { reader ->
                     var completedNormally = false
                     while (isActive) {
@@ -488,6 +515,7 @@ object SearchService {
                                         }
                                     }.filter { !it.isShortDrama }
                                     if (parsed.isNotEmpty()) {
+                                        _serverResultsCount += parsed.size
                                         _eventFlow.emit(SearchEvent.Results(parsed))
                                     }
                                 }
@@ -543,13 +571,21 @@ object SearchService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (_fellBackToLocal) {
+                // 首源兜底自己 cancel 的 SSE：不报错、不等短剧，立刻在主协程里跑本地直连
+                Log.w(TAG, "首源兜底接管（SSE 已取消：${e.message}），改走本地直连搜索")
+                shortDramaJob.cancel()
+                localSearch(query, skipShortDrama = true)
+                return@withContext
+            }
+            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
             // v2.9.40：连接超时 / 服务端不可达 / SSE 中断 —— 一律降级 TV 直连，
             //   旧行为是直接 emit Error 收工，用户看到的就是「转圈很久，最后一个源都没有」。
-            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
             Log.w(TAG, "服务端聚合异常（${e.message}），降级 TV 直连搜索")
             shortDramaJob.cancel()
             localSearch(query, skipShortDrama = true)
         } finally {
+            try { fallbackJob?.cancel() } catch (_: Exception) {}
             try { call?.cancel() } catch (_: Exception) {}
             _serverCall = null
             shortDramaJob.cancel()
