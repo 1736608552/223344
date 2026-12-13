@@ -1969,7 +1969,9 @@ class _UserMenuState extends State<UserMenu> {
               _buildDivider(),
               _buildOptionSelector(
                 title: 'DoH 防污染解析',
-                currentValue: _dohEnabled ? '开启' : '关闭',
+                // v2.9.40：默认关闭。开启后每个未缓存域名先付一次 DoH 建连超时才回退
+                //   系统 DNS，首搜明显变慢，开启态直接在值里标出来。
+                currentValue: _dohEnabled ? '开启（首搜可能变慢）' : '关闭（默认）',
                 options: const ['开启', '关闭'],
                 onChanged: (value) async {
                   final next = value == '开启';

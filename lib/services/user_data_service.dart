@@ -827,13 +827,18 @@ class UserDataService {
 
   static bool getDohEnabledSync() {
     if (_dohEnabledCache != null) return _dohEnabledCache!;
-    return true;
+    // v2.9.40：默认值 true → false（与 TV 端同步）。
+    //   v2.9.37 把 DoH 设成默认开启，首次搜索时所有采集站域名缓存全 miss，
+    //   每个域名都要先付一次 DoH 的 HTTPS 建连（2.5s 超时）才回退系统 DNS，
+    //   整轮出源被拖到 8s+，用户反馈「很久才出源」。
+    //   DoH 是「防污染」可选项，不该默认接管全部请求。
+    return false;
   }
 
   static Future<bool> getDohEnabled() async {
     if (_dohEnabledCache != null) return _dohEnabledCache!;
     final prefs = await SharedPreferences.getInstance();
-    final v = prefs.getBool(_dohEnabledKey) ?? true;
+    final v = prefs.getBool(_dohEnabledKey) ?? false;
     _dohEnabledCache = v;
     return v;
   }
@@ -1674,7 +1679,7 @@ class UserDataService {
     }
     if (_dohEnabledCache == null) {
       final prefs = await SharedPreferences.getInstance();
-      _dohEnabledCache = prefs.getBool(_dohEnabledKey) ?? true;
+      _dohEnabledCache = prefs.getBool(_dohEnabledKey) ?? false;
     }
     if (_dohProviderCache == null) {
       final prefs = await SharedPreferences.getInstance();

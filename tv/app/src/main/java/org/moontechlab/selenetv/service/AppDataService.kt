@@ -853,7 +853,14 @@ object AppDataService {
     private const val KEY_DOH_PROVIDER = "doh_provider"
 
     fun isDohEnabled(): Boolean {
-        return prefs.getBoolean(KEY_DOH_ENABLED, true)
+        // v2.9.40：默认值从 true 改回 false。
+        //   v2.9.37 把 DoH 设成默认开启，并且 MediaHttp 的通用客户端（21 个采集站
+        //   搜索/详情/封面全走它）挂上了 dns(DohDns)。电视裸网下首搜时所有采集站
+        //   域名缓存全 miss，每个域名都要先付一次 DoH 的 HTTPS 建连（bootstrap 超时
+        //   2.5s），失败才回退系统 DNS —— 整轮出源从 2~4s 被拖到 8s 以上，
+        //   实测用户反馈「很久才出源」。DoH 是「防污染」可选项，不该默认接管全部请求。
+        //   需要防污染的域名用户可在设置里手动开启（设置 → 网络 → DoH 防污染解析）。
+        return prefs.getBoolean(KEY_DOH_ENABLED, false)
     }
 
     fun setDohEnabled(enabled: Boolean) {

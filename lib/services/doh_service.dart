@@ -98,12 +98,24 @@ class DohService {
   static final Map<String, _CacheEntry> _cache = {};
   static const Duration _cacheTtl = Duration(minutes: 5);
 
+  // v2.9.40 失败熔断：一次 DoH 解析失败（超时 / 非 200 / 空 Answer）后，
+  //   冷却 60s 内的所有域名直接走系统 DNS。
+  //   没有熔断时，「21 个采集站域名缓存全 miss + 网络对 DoH 不通」会让首搜
+  //   变成 21 次串行的 2.5s 建连超时 = 50s+ 的空白等待（用户反馈「很久才出源」）。
+  static DateTime? _coolDownUntil;
+  static const Duration _coolDown = Duration(seconds: 60);
+
   static void clearCache() {
     _cache.clear();
+    _coolDownUntil = null;
   }
 
   static Future<String?> resolveHost(String host) async {
     if (!UserDataService.getDohEnabledSync()) return null;
+    final now = DateTime.now();
+    // 熔断窗口内：不再尝试 DoH，交回系统 DNS（调用方拿到 null 即走原生解析）
+    final coolDown = _coolDownUntil;
+    if (coolDown != null && now.isBefore(coolDown)) return null;
     final h = host.toLowerCase();
     for (final suffix in _shortDramaBypassSuffixes) {
       if (h == suffix || h.endsWith('.$suffix')) return null;
@@ -118,36 +130,50 @@ class DohService {
     final provider = getProvider(UserDataService.getDohProviderSync());
     final key = '${provider.id}:$host';
     final cached = _cache[key];
-    final now = DateTime.now();
     if (cached != null && now.isBefore(cached.expireAt)) {
       return cached.ip;
     }
 
     final client = HttpClient()
-      ..connectionTimeout = const Duration(milliseconds: 2500);
+      ..connectionTimeout = const Duration(milliseconds: 1500);
     try {
       final uri = Uri.parse('${provider.endpoint}?name=$host&type=A');
       final req = await client.getUrl(uri);
       req.headers.set('Accept', 'application/dns-json');
-      final resp = await req.close().timeout(const Duration(milliseconds: 2500));
-      if (resp.statusCode != 200) return null;
+      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
+      if (resp.statusCode != 200) {
+        _coolDownUntil = DateTime.now().add(_coolDown);
+        return null;
+      }
       final body = await resp.transform(utf8.decoder).join();
-      if (body.isEmpty) return null;
+      if (body.isEmpty) {
+        _coolDownUntil = DateTime.now().add(_coolDown);
+        return null;
+      }
       final jsonMap = jsonDecode(body);
-      if (jsonMap is! Map<String, dynamic>) return null;
+      if (jsonMap is! Map<String, dynamic>) {
+        _coolDownUntil = DateTime.now().add(_coolDown);
+        return null;
+      }
       final answers = jsonMap['Answer'];
-      if (answers is! List) return null;
+      if (answers is! List) {
+        _coolDownUntil = DateTime.now().add(_coolDown);
+        return null;
+      }
       for (final item in answers) {
         if (item is Map && item['type'] == 1) {
           final ip = (item['data'] ?? '').toString().trim();
           if (ip.isNotEmpty) {
             _cache[key] = _CacheEntry(ip: ip, expireAt: now.add(_cacheTtl));
+            _coolDownUntil = null; // 解析成功，解除熔断
             return ip;
           }
         }
       }
+      _coolDownUntil = DateTime.now().add(_coolDown);
       return null;
     } catch (_) {
+      _coolDownUntil = DateTime.now().add(_coolDown);
       return null;
     } finally {
       client.close(force: true);

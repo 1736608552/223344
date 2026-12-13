@@ -47,17 +47,25 @@ object DohDns : Dns {
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
 
+    // v2.9.40 失败熔断：一次 DoH 解析失败（超时 / 非 2xx / 空 Answer）后，
+    //   冷却 60s 内所有域名直接走系统 DNS。没有熔断时，“21 个采集站域名缓存全 miss
+    //   + 网络对 DoH 不通”就是 21 次串行的建连超时，首搜直接卡死几十秒。
+    @Volatile private var coolDownUntilMs = 0L
+    private const val COOL_DOWN_MS = 60_000L
+
     // 独立 bootstrap 客户端（不挂载 DohDns，避免递归解析 DoH 自身域名）
     private val bootstrapClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(2500, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .writeTimeout(2500, TimeUnit.MILLISECONDS)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .writeTimeout(1500, TimeUnit.MILLISECONDS)
+            .callTimeout(1500, TimeUnit.MILLISECONDS)
             .build()
     }
 
     fun clearCache() {
         cache.clear()
+        coolDownUntilMs = 0L
     }
 
     private val SHORT_DRAMA_BYPASS_SUFFIXES = listOf(
@@ -109,12 +117,20 @@ object DohDns : Dns {
             }
         }
 
+        // 熔断窗口内：不再尝试 DoH，直接交回系统 DNS
+        if (now < coolDownUntilMs) {
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
         val resolved = runCatching { queryDoh(provider, hostname) }.getOrNull()
         if (!resolved.isNullOrEmpty()) {
             cache[cacheKey] = CacheEntry(resolved, now + CACHE_TTL_MS)
+            coolDownUntilMs = 0L // 解析成功，解除熔断
             return resolved
         }
 
+        // 解析失败：开启熔断，后续域名 60s 内不再各白等一次超时
+        coolDownUntilMs = System.currentTimeMillis() + COOL_DOWN_MS
         return Dns.SYSTEM.lookup(hostname)
     }
 

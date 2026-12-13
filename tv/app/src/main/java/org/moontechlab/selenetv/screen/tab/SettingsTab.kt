@@ -436,7 +436,9 @@ fun SettingsTab(
                 )
                 SettingRow(
                     label = "DoH 防污染解析",
-                    value = if (dohEnabled) "开启" else "关闭",
+                    // v2.9.40：默认关闭。开启后每个未缓存的域名都要先付一次 DoH 建连
+                    //   （1.5s 超时）才回退系统 DNS，首搜会明显变慢，故在开启态直接标出来。
+                    value = if (dohEnabled) "开启 (首搜可能变慢)" else "关闭 (默认)",
                     onClick = {
                         val next = !dohEnabled
                         dohEnabled = next
