@@ -209,6 +209,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   // 当前选中的源 / 集
   SearchResult? _selectedSource;
   int _currentEpisodeIndex = 0;
+  // v2.9.36 播放失败自动换源：记录失败过的源 key，自动切换时跳过，防两个坏源来回死循环。
+  // 会话级（State 生命周期）。候选顺序取 _sourceResults 原序 = 流式到达序（快源先到），
+  // 「最快优先」由搜索层的 2.2s 对冲竞速+流式秒出天然供给，这里只消费顺序。短剧不进此链路。
+  final Set<String> _failedSourceKeys = <String>{};
+  int _autoSwitchCount = 0;
   // v2.0.51: 选集 PageView 控制器 + notifier (给翻页 badge "1/2" 用,
   //   滑动 PageView 时 badge 数字跟着变)
   late final PageController _episodesPageController;
@@ -4907,9 +4912,53 @@ class _PlayerScreenState extends State<PlayerScreen>
         DuanjuCoreBridge.instance.invalidatePlaybackPlan(healDramaId, index + 1);
         await _playEpisode(index, selfHeal: true);
       }
+      // v2.9.36 普通源自动换源（用户要求「第一个源没资源就第二个第三个直到找到」）：
+      // 失败源记入集合，按候选顺序自动切下一个；全部候选试过才停在错误 UI。
+      // 显式 !isShortDrama：短剧（含自愈次数用尽）一律不进，落点行为与改动前完全一致。
+      else if (!isShortDrama) {
+        await _autoSwitchToNextSource();
+        return;
+      }
     }
     // v2.5.34: 切集时刷弹幕 — 静默 fire-and-forget, 不阻塞播放
     unawaited(_reloadDanmakuForNewEpisode());
+  }
+
+  /// v2.9.36 播放失败自动换源（普通源专用，短剧绝不进入）。
+  ///
+  /// 用户诉求「第一个源没资源就第二个第三个直到找到」：
+  ///  - 失败源记入 _failedSourceKeys（防两个坏源来回死循环）；
+  ///  - 候选顺序 = _sourceResults 原序 = 流式到达序（搜索层 2.2s 对冲竞速让快源先到，
+  ///    天然「最快优先」）；手动优选测速后仍按列表现序；
+  ///  - 优先选「还能看到当前这一集」的源，全都集数不够时回落第一个候选（从第 1 集播）；
+  ///  - 全部候选都试过才停在错误 UI，交给用户手动选源；
+  ///  - 换源后显式 _playEpisode 起播（_selectSource 只置状态不播放，见其实现）。
+  Future<void> _autoSwitchToNextSource() async {
+    final cur = _selectedSource;
+    final curKey = cur == null ? '' : '${cur.source}+${cur.id}';
+    if (cur != null) _failedSourceKeys.add(curKey);
+    final candidates = _sourceResults.where((r) {
+      final k = '${r.source}+${r.id}';
+      return r.episodes.isNotEmpty && k != curKey && !_failedSourceKeys.contains(k);
+    }).toList();
+    if (candidates.isEmpty) {
+      DiaryService.add('[自动换源] 无可切换候选（候选 ${_sourceResults.length} 条、已失败 ${_failedSourceKeys.length} 个），保留错误界面');
+      return;
+    }
+    final idx = _currentEpisodeIndex;
+    final next = candidates.firstWhere(
+      (r) => idx <= r.episodes.length - 1,
+      orElse: () => candidates.first,
+    );
+    final targetIdx = idx <= next.episodes.length - 1 ? idx : 0;
+    _autoSwitchCount++;
+    if (!mounted) return;
+    setState(() => _error = null);
+    _toast('此源播放失败，已自动切换到「${next.sourceName}」（第 $_autoSwitchCount 个源）');
+    DiaryService.add('[自动换源] ${cur?.source ?? '?'} 失败 → ${next.source}(${next.sourceName}) 第 ${targetIdx + 1} 集');
+    // 与源面板手动选源同链路：先置源（内部重置跳过段/缩放/测当前源），再起播
+    _selectSource(next, episodeIndex: targetIdx);
+    await _playEpisode(targetIdx);
   }
 
   /// 等待 player 真正开始解码 (position stream 第一次回传)

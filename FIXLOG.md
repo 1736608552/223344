@@ -1,6 +1,6 @@
 # LunaTV-Mobile 修复日记
 
-## v2.9.46 (2026-12-13)
+## v2.9.47 (2026-12-13)
 
 ### PC / iOS 短剧零可用：V5 签名只有 Kotlin 实现，Dart 侧停在旧信封
 
@@ -38,7 +38,7 @@
   - `_signHongguo()` 保留但加 `// ignore: unused_element`，作为 V5 的对照实现与快速回滚点。
 - 新增 `test/hongguo_v5_verify.dart`：39 条黄金向量回归。
 - 新增 `docs/hongguo-v5-dart-port.md`：字段序表 + 8 条移植坑 + 维护提示。
-- `pubspec.yaml`：`2.9.26+20954` → `2.9.46+20974`。
+- `pubspec.yaml`：`2.9.26+20954` → `2.9.47+20975`。
 
 **验证（两层）**
 

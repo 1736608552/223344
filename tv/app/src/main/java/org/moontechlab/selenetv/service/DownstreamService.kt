@@ -152,6 +152,44 @@ object DownstreamService {
     )
 
     /**
+     * 被墙采集源 → tmdb-proxy Worker /cms/{key} 反代映射表。
+     *
+     * 2026-12 国内电信裸网实测：21 个采集源里 15 个被 GFW 阻断，两层死因——
+     * ① 域名 DNS 污染（解析到 Facebook/Twitter IP 段）；② 真实 IP TCP 黑洞。
+     * DoH 只能救第①层救不了第②层，唯一出路是让客户端只连 CF 边缘（国内可达），
+     * 由 Worker 从海外回源源站。Worker 端对应 tmdb-proxy 仓库的 /cms/{key} 路由。
+     */
+    private val CMS_PROXY_HOST_MAP = linkedMapOf(
+        "cj.lziapi.com" to "lz",        // 量子专线
+        "bfzyapi.com" to "bf",          // 暴风专线
+        "api.xinlangapi.com" to "xl",   // 新浪资源
+        "subocaiji.com" to "sb",        // 资源帝
+        "api.ukuapi.com" to "uk",       // UK资源（301 → 88）
+        "api.ukuapi88.com" to "uk",
+        "jszyapi.com" to "js",          // 极速资源
+        "m3u8.apiyhzy.com" to "yh",     // 影巢资源
+        "ikunzyapi.com" to "ikun",      // iKun资源（时通时断，顺手走代理求稳）
+        "zuidazy.me" to "zd"            // 资源最（同上）
+    )
+
+    /**
+     * 若配置了 Worker 代理地址且域名命中被墙映射，把 API 地址重写为
+     * {worker}/cms/{key}/...；未配置 Worker 或域名不在名单时原样返回（行为不变）。
+     */
+    fun rewriteWithCmsProxy(api: String): String {
+        if (!AppDataService.isCmsProxyEnabledSync()) return api // 用户关闭开关：完全走原直连
+        val worker = AppDataService.getWorkerProxyUrlSync().trim().trimEnd('/')
+        if (worker.isEmpty() || worker.contains("127.0.0.1") || worker.contains("localhost")) return api
+        if (api.contains("/cms/")) return api // 已是反代 URL，防重复包裹
+        val host = runCatching { java.net.URI(api.trim()).host }.getOrNull() ?: return api
+        val key = CMS_PROXY_HOST_MAP[host]
+            ?: CMS_PROXY_HOST_MAP.entries.firstOrNull { host.endsWith(it.key) }?.value
+            ?: return api
+        val path = api.trim().substringAfter(host, "")
+        return "$worker/cms/$key$path"
+    }
+
+    /**
      * 获取资源真实生效的 API 基础地址（支持专线映射解析）
      */
     fun resolveEffectiveApi(resource: SearchResource): String {
@@ -162,10 +200,10 @@ object DownstreamService {
 
         for (m in GULUGULU_MAPPINGS) {
             if (m.match(key, name, apiLower)) {
-                return m.targetApi
+                return rewriteWithCmsProxy(m.targetApi)
             }
         }
-        return rawApi
+        return rewriteWithCmsProxy(rawApi)
     }
 
     /**
@@ -434,7 +472,11 @@ object DownstreamService {
             year = year,
             desc = cleanHtmlTags(item["vod_content"]?.jsonPrimitive?.contentOrNull),
             typeName = item["type_name"]?.jsonPrimitive?.contentOrNull,
-            doubanId = item["vod_douban_id"]?.jsonPrimitive?.longOrNull
+            // v2.9.33：采集站用 vod_douban_id=0 表示「未填写」，此前 longOrNull 把 0
+            // 当成真实 ID 存入，matchesContent 里 "0" != 锚 ID → else false 整批踢掉
+            // （实锤：剧集分类点开《云初令》只剩 2 源 —— 9 站里 5 站填 0 全被踢；
+            // 顺带污染投票池 tier2 的 doubanIds 多数表决）。归一为 null 走标题判定。
+            doubanId = item["vod_douban_id"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0 }
         )
     }
 

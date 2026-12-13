@@ -113,6 +113,8 @@ fun SettingsTab(
     var m3u8ProxyUrl by remember { mutableStateOf("") }
     var playerType by remember { mutableStateOf("") }
     var decodeMode by remember { mutableStateOf("") }
+    // v2.9.30：画面合成方式（false = SurfaceView 硬件直通，默认；true = TextureView 色彩修正）
+    var glSurface by remember { mutableStateOf(org.moontechlab.selenetv.service.AppDataService.isTvGlSurface()) }
     var searchOrigin by remember { mutableStateOf("") }
     // v2.9.18：libmpv 32 位库要求 API 24（依赖 bionic fseeko64），只判 SDK_INT>=21
     // 会让 API 23 的老机型在设置里看到「MPV 可选」、选了却每次起播都报加载失败。
@@ -163,6 +165,7 @@ fun SettingsTab(
     // 网络加速状态
     var workerProxyUrl by remember { mutableStateOf("") }
     var tmdbProxyEnabled by remember { mutableStateOf(true) }
+    var cmsProxyEnabled by remember { mutableStateOf(true) }
     var bangumiProxyEnabled by remember { mutableStateOf(true) }
     var githubDataSource by remember { mutableStateOf("自动测速优选 (CDN)") }
     var showGithubDataSourceDialog by remember { mutableStateOf(false) }
@@ -243,6 +246,7 @@ fun SettingsTab(
         }
         workerProxyUrl = AppDataService.getWorkerProxyUrlSync()
         tmdbProxyEnabled = AppDataService.isTmdbProxyEnabledSync()
+        cmsProxyEnabled = AppDataService.isCmsProxyEnabledSync()
         bangumiProxyEnabled = AppDataService.isBangumiProxyEnabledSync()
         githubDataSource = AppDataService.getGithubDataSourceDisplayName()
     }
@@ -418,6 +422,15 @@ fun SettingsTab(
                     }
                 )
                 SettingRow(
+                    label = "采集源代理加速",
+                    value = if (cmsProxyEnabled) "开启" else "关闭",
+                    onClick = {
+                        val next = !cmsProxyEnabled
+                        cmsProxyEnabled = next
+                        coroutineScope.launch { AppDataService.setCmsProxyEnabled(next) }
+                    }
+                )
+                SettingRow(
                     label = "Bangumi 加速",
                     value = if (bangumiProxyEnabled) "开启" else "关闭",
                     onClick = {
@@ -478,6 +491,18 @@ fun SettingsTab(
                     value = decodeMode.ifEmpty { "硬解" },
                     onClick = { showDecodeModeDialog = true },
                     modifier = Modifier.focusRequester(decodeModeFocusRequester)
+                )
+                // 画面合成方式（v2.9.30）：默认 SurfaceView 硬件直通（最流畅）；
+                // 画面暗部发黑时切到 TextureView 色彩修正（正常色彩，老盒子可能掉帧）。
+                // 纯手动开关，不做自动判定 —— 两件事在 32 位老固件上互斥，选择权交给用户。
+                SettingRow(
+                    label = "画面合成",
+                    value = if (glSurface) "色彩修正" else "硬件直通",
+                    onClick = {
+                        val next = !glSurface
+                        glSurface = next
+                        org.moontechlab.selenetv.service.AppDataService.setTvGlSurface(next)
+                    },
                 )
                 // 弹幕默认模式（点按循环）：关闭=完全不请求/不显示按键；手动=probe 但不自动选源；自动=自动选最佳源。
                 SettingRow(

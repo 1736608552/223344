@@ -736,6 +736,7 @@ object AppDataService {
     // ==================== 统一加速与代理 Worker 配置 ====================
     private const val KEY_WORKER_PROXY_URL = "worker_proxy_url"
     private const val KEY_TMDB_PROXY_ENABLED = "tmdb_proxy_enabled"
+    private const val KEY_CMS_PROXY_ENABLED = "cms_proxy_enabled"
     private const val KEY_BANGUMI_PROXY_ENABLED = "bangumi_proxy_enabled"
     private const val KEY_GITHUB_PROXY_ENABLED = "github_proxy_enabled"
 
@@ -776,6 +777,18 @@ object AppDataService {
 
     suspend fun setTmdbProxyEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
         prefs.edit().putBoolean(KEY_TMDB_PROXY_ENABLED, enabled).apply()
+    }
+
+    /**
+     * 采集源 CF 反代加速开关（设置 → 网络加速 → 采集源代理加速）。
+     * 开启时直连搜索会把被墙采集源的 API 地址重写为 Worker /cms/{key} 反代；
+     * 关闭时完全走原始直连地址（v2.9.43 及以前的行为）。默认开启。
+     */
+    fun isCmsProxyEnabledSync(): Boolean =
+        prefs.getBoolean(KEY_CMS_PROXY_ENABLED, true)
+
+    suspend fun setCmsProxyEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_CMS_PROXY_ENABLED, enabled).apply()
     }
 
     fun isBangumiProxyEnabledSync(): Boolean =
@@ -853,12 +866,43 @@ object AppDataService {
     private const val KEY_DOH_PROVIDER = "doh_provider"
 
     fun isDohEnabled(): Boolean {
-        return prefs.getBoolean(KEY_DOH_ENABLED, true)
+        // v2.9.42：默认值改回 false。DoH 是「防污染」可选项，不该默认接管全部请求 ——
+        //   电视裸网下首搜时所有采集站域名缓存全 miss，每个域名都要先付一次 DoH 建连
+        //   （bootstrap 超时），失败才回退系统 DNS，整轮出源被拖长；
+        //   实测用户「关掉 DoH 还是慢」说明它不是主因，但默认开着只会白添开销。
+        //   需要防污染的域名用户可在设置里手动开启（设置 → 网络 → DoH 防污染解析）。
+        return prefs.getBoolean(KEY_DOH_ENABLED, false)
     }
 
     fun setDohEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DOH_ENABLED, enabled).apply()
         DohDns.clearCache()
+    }
+
+    // ==================== 画面合成方式（色彩修正 / 硬件直通） ====================
+
+    /**
+     * [KEY_TV_GL_SURFACE] 视频画面走哪条显示通道 —— 一个纯手动的二选一开关。
+     *
+     *   false（默认）= SurfaceView 硬件直通：解码器 YUV → gralloc → 晶晨 VPP → 显示控制器
+     *     硬件叠加平面。GPU 不参与，零拷贝，帧率最高。代价：32 位固件的 VPP 不认未标注
+     *     的 buffer 范围，画面暗部会压死（「偏黑」）。
+     *   true = TextureView GPU 合成：每一帧由 Mali 采样成 RGBA，与系统 UI 同一条合成链路，
+     *     暗部正常。代价：多一次全屏 GPU 拷贝 + 一次 SurfaceFlinger 合成，老盒子掉帧。
+     *
+     * 两件事在 32 位老固件上是物理互斥的，没有第三条路，所以把选择权交给用户：
+     * 默认按「流畅优先」走硬件直通，觉得发黑就去设置里切一次，配置随进程重启保持。
+     *
+     * 为什么不做成「按位数自动」：v2.9.27 那样按 ABI 自动切，等于强迫所有 32 位用户
+     * 用掉帧换色彩，装机反馈是「好卡」。默认值必须是用户上一次真实体验里更难受的那一端
+     * 的相反面 —— 掉帧比偏黑更影响看剧。
+     */
+    private const val KEY_TV_GL_SURFACE = "tv_gl_surface"
+
+    fun isTvGlSurface(): Boolean = prefs.getBoolean(KEY_TV_GL_SURFACE, false)
+
+    fun setTvGlSurface(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TV_GL_SURFACE, enabled).apply()
     }
 
     fun getDohProvider(): String {

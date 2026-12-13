@@ -95,8 +95,12 @@ jobs:
     #   原 runs-on: macos-14 的 job 会在启动前被直接取消（steps 为空、runner_id=0），
     #   check-run 注解原文：The configuration 'macos-14-arm64-us-default' is not supported。
     #   表现是 v2.7.96~v2.7.98 三版 Release 里完全没有 IPA（v2.7.47 还有）。
-    #   改用当前 GA 的 macos-15（Apple Silicon 标准镜像），iOS 真机 arm64 产物原生产出。
-    runs-on: macos-15
+    #   改用当时 GA 的 macos-15。
+    # v2.9.33: macos-15 于 2026-08-02 进入退役期，退役过程按 24h brownout 窗口
+    #   逐步摘除 —— v2.9.33 build#160 两次在启动前被取消（steps=0），与 macos-14
+    #   退役时症状一致（3 小时前的 build#159 还成功，撞窗口）。切到已 GA 一年的
+    #   macos-26（Tahoe，Xcode 26），iOS 真机 arm64 产物不变。
+    runs-on: macos-26
     env:
       LANG: en_US.UTF-8
     steps:

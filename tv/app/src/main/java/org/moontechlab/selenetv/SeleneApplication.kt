@@ -75,6 +75,27 @@ class SeleneApplication : Application(), ImageLoaderFactory {
                 if (!ok) withContext(Dispatchers.Main) { MoonToast.show("订阅刷新失败") }
             }
         }
+
+        // v2.9.42：连接保活 —— 这才是「网页端快」的根因。
+        //
+        //   实机实测（关软路由、国内裸网直连 la.fn1.xx.kg）：
+        //     新建连接 TCP 0.24s + TLS 0.49s，抖动到 1.2~1.5s，偶发 4.3s / 91s 直接黑洞；
+        //     复用同一条连接 time_appconnect=0.000s、TTFB 0.26s。
+        //   浏览器页面一开就握着一条 HTTP/2 长连接，所以它「又快又准」；
+        //   电视端每次搜索都重新握手，这就是「很久才出源」的固定开销。
+        //
+        //   这里启动后先预热一次，之后每 3 分钟对源表接口打一次 4s 封顶的轻量请求
+        //   （失败静默），把 TCP/TLS 连接一直养在 OkHttp 共享连接池里 ——
+        //   sseClient 由 MediaHttp.httpClient newBuilder 派生，共用同一个池。
+        //   源表结果同时进缓存，搜索时连源列表都不用等。
+        if (!AppDataService.isLocalModeSync() && !AppDataService.getServerUrlSync().isNullOrBlank()) {
+            applicationScope.launch {
+                while (true) {
+                    runCatching { org.moontechlab.selenetv.data.server.ServerSourcesRepository.prewarm() }
+                    kotlinx.coroutines.delay(3 * 60 * 1000L)
+                }
+            }
+        }
     }
     
     private fun startRemoteControlServer() {

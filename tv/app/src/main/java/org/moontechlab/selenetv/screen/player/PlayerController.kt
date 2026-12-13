@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.annotation.MainThread
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -53,6 +54,37 @@ class PlayerController(
      * HDR 片源不受影响（见渲染器内 isHdr 判断）。
      */
     private val forceLimitedRange = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    /**
+     * v2.9.30：画面合成方式改为**纯手动开关**，默认回到 v2.9.26 的 SurfaceView 硬件直通。
+     *
+     * 背景：v2.9.27 为了修「32 位进程画面偏黑」按 ABI 自动切到 TextureView，黑是好了，
+     * 但装机反馈变成「好卡、画面掉帧」——TextureView 把每帧 YUV 拷进 GPU 纹理、由 Mali
+     * 采样成 RGBA，再让 SurfaceFlinger 和界面层一起做 GPU 合成，视频从此不走 HWC 硬件
+     * 叠加平面。老盒子（S905/T962 一类，Mali-450 级 GPU）上 1080p 就吃不住。
+     * SurfaceView 走 gralloc 直通 → 晶晨 VPP → 显示控制器硬件叠加，GPU 完全不参与。
+     *
+     * 结论：偏黑和掉帧在 32 位老固件上是互斥的，自动化选哪边都会得罪一半场景。
+     * 所以把选择权交出去：默认「流畅」（false = SurfaceView），觉得发黑再去
+     * 设置 → 播放 → 画面合成 切到「色彩修正」（true = TextureView），值持久化。
+     *
+     * [textureSurfaceMode] 是 Compose 可观察状态：切换后 [VideoSurface] 里 key() 变化，
+     * PlayerView 连同它的 Surface/TextureView 一起重建，ExoPlayer 由 `player = exo` 自动
+     * 换绑输出面，不需要重建播放器、不打断当前播放进度。
+     */
+    private val textureSurfaceMode =
+        androidx.compose.runtime.mutableStateOf(org.moontechlab.selenetv.service.AppDataService.isTvGlSurface())
+
+    /** 非 Compose 线程（播放内核代码）读表面类型时用这个，避免在渲染线程里读状态。 */
+    private val useTextureSurface =
+        java.util.concurrent.atomic.AtomicBoolean(textureSurfaceMode.value)
+
+    /** 供设置页切换后立即生效：改偏好 + 改开关 + 触发重组。 */
+    fun setTextureSurface(enabled: Boolean) {
+        org.moontechlab.selenetv.service.AppDataService.setTvGlSurface(enabled)
+        useTextureSurface.set(enabled)
+        textureSurfaceMode.value = enabled
+    }
 
     /**
      * v2.7.83: 「所有源默认最高分辨率播放」
@@ -502,24 +534,43 @@ class PlayerController(
 
     @Composable
     override fun VideoSurface(modifier: Modifier) {
-        // surface_view 硬件直通图层：视频像素直通 VPU 视频处理单元，零拷贝，杜绝机顶盒掉帧（见 R.layout.player_view_surface）。
-        AndroidView(
-            factory = { ctx ->
-                (android.view.LayoutInflater.from(ctx)
-                    .inflate(org.moontechlab.selenetv.R.layout.player_view_surface, null) as PlayerView)
-                    .apply {
-                        useController = false
-                        player = exo
-                        setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                        resizeMode = exoResizeMode(this@PlayerController.resizeMode)
+        // v2.9.30：表面类型由设置页的「画面合成」决定，默认 surface_view（硬件直通、最流畅）。
+        //   surface_view  → 解码器 YUV 经 gralloc 直通晶晨 VPP，硬件叠加，零拷贝；暗部可能压黑。
+        //   texture_view  → Mali 采样成 RGBA 交给 SurfaceFlinger 合成；色彩正常，老盒子掉帧。
+        // 两个 layout 除 surface_type 外完全一致（controller=false / resize_mode=fit）。
+        // key(textureMode)：切换时整棵 AndroidView 重建，PlayerView 换绑新 Surface，
+        //   播放器实例与播放位置都不动，所以切完接着播、不回到片头。
+        val textureMode = textureSurfaceMode.value
+        key(textureMode) {
+            AndroidView(
+                factory = { ctx ->
+                    val layoutRes = if (textureMode) {
+                        org.moontechlab.selenetv.R.layout.player_view_texture
+                    } else {
+                        org.moontechlab.selenetv.R.layout.player_view_surface
                     }
-                    .also { playerView = it }
-            },
-            onRelease = {
-                playerView?.player = null
-                playerView = null
-            },
-            modifier = modifier,
-        )
+                    android.util.Log.i(
+                        "VideoSurface",
+                        "视频表面 = ${if (textureMode) "texture_view" else "surface_view"}" +
+                            "（${if (isProcess64Bit()) "64" else "32"} 位进程, sdk=${android.os.Build.VERSION.SDK_INT}," +
+                            " ABI=${android.os.Build.SUPPORTED_ABIS.joinToString(",")})",
+                    )
+                    (android.view.LayoutInflater.from(ctx)
+                        .inflate(layoutRes, null) as PlayerView)
+                        .apply {
+                            useController = false
+                            player = exo
+                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                            resizeMode = exoResizeMode(this@PlayerController.resizeMode)
+                        }
+                        .also { playerView = it }
+                },
+                onRelease = {
+                    playerView?.player = null
+                    playerView = null
+                },
+                modifier = modifier,
+            )
+        }
     }
 }

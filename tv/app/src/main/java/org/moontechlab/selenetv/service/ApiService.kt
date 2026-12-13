@@ -17,11 +17,14 @@ import org.moontechlab.selenetv.model.FavoriteItem
 import org.moontechlab.selenetv.model.LiveSource
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResource
+import org.moontechlab.selenetv.model.SearchResult
 import java.io.BufferedReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import okhttp3.Request
 
 /**
  * API 异常类
@@ -508,4 +511,150 @@ object ApiService {
             connection.disconnect()
         }
     }
+
+    /**
+     * v2.9.42：源表「短超时 + 走共享连接池」拉取。
+     *
+     * [getSearchResources] 走的是 30s 超时的 HttpURLConnection —— 服务端慢 / 不通时，
+     * 任何在搜索首帧同步调它的地方都会被卡住最多 30 秒，一个源都不出，
+     * 现场表现就是「一直转圈、很久才出源」，且切换 DoH 开关毫无改善（这是 HTTP 超时，不是 DNS）。
+     *
+     * 这里改成走 [MediaHttp.httpClient]（与 SSE 搜索共用同一个 OkHttp ConnectionPool）：
+     *   · 4s 封顶，失败就抛，调用方回退本地备份；
+     *   · 顺带把 TCP/TLS 连接养在池子里，下一次搜索直接复用（实测复用后 time_appconnect=0.000s）。
+     */
+    fun getSearchResourcesFast(timeoutMs: Long = 4_000L): List<SearchResource> {
+        val url = buildUrl("/api/search/resources")
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("Cookie", getCookies())
+            .build()
+        val call = MediaHttp.httpClient.newCall(request)
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            val code = resp.code
+            if (code == 401) throw ApiException("登录状态失效，请重新登录", code)
+            if (code < 200 || code >= 300) throw ApiException("网络请求失败 ($code)", code)
+            val text = resp.body?.string().orEmpty()
+            if (text.isBlank()) throw ApiException("响应为空", code)
+            val list = json.decodeFromString<List<SearchResource>>(text)
+            if (list.isNotEmpty()) {
+                org.moontechlab.selenetv.data.local.LocalStore.saveServerSourcesBackup(list)
+            }
+            return list
+        }
+    }
+
+    /**
+     * v2.9.43：详情页源搜索主路 —— 对齐网页端/手机端播放页的「/api/search 全量聚合」。
+     *
+     * 网页端与手机端播放页（详情页点开剧集后的源列表）从来不用 SSE：
+     * 一次 `GET /api/search?q=` 拿后端聚合好的全量结果（20s 超时），
+     * 源数 <5 时带时间戳绕过 Vercel 边缘缓存重取（v2.8.18 同款现场：
+     * 后端把「部分采集站 15s 内没返回」的残缺结果也标了 2h 的 public 缓存，
+     * 之后所有人搜同一部片都只有那几条源）。TV 详情页此前走 SSE 逐源流，
+     * 用户看到的就是「手机/网页端快而准，TV 又慢源又少」。
+     *
+     * 走 [MediaHttp.httpClient]：与 SSE/保活共用同一个 OkHttp ConnectionPool，
+     * 热连接复用（time_appconnect=0.000s）。
+     */
+    fun fetchAggregatedSearch(
+        query: String,
+        bypassCache: Boolean = false,
+        timeoutMs: Long = 20_000L,
+    ): List<SearchResult> {
+        val normalized = normalizeSearchQuery(query)
+        if (normalized.isBlank()) return emptyList()
+        val url = buildUrl("/api/search") +
+            "?q=" + URLEncoder.encode(normalized, "UTF-8") +
+            (if (bypassCache) "&_t=${System.currentTimeMillis()}" else "")
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+            .header("Cookie", getCookies())
+            .build()
+        val call = MediaHttp.httpClient.newCall(request)
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            val code = resp.code
+            if (code == 401) throw ApiException("登录状态失效，请重新登录", code)
+            if (code < 200 || code >= 300) throw ApiException("网络请求失败 ($code)", code)
+            val text = resp.body?.string().orEmpty()
+            if (text.isBlank()) return emptyList()
+            val root = json.parseToJsonElement(text).jsonObject
+            val arr = root["results"]?.jsonArray ?: return emptyList()
+            return arr.mapNotNull { el ->
+                runCatching { json.decodeFromJsonElement(SearchResult.serializer(), el) }.getOrNull()
+            }.distinctBy { "${it.source}+${it.id}" }
+        }
+    }
+
+    /**
+     * 与手机端 api_service._normalizeSearchQuery 1:1 的搜索词归一化
+     * （v2.5.77/79/81 全套）：全角→半角、剥装饰性符号与 emoji/零宽字符、
+     * 中文标点映射、连续空白 collapse、小写化。后端 LunaTV 对
+     * 「ＭＥ！」和「ME!」是两个串，不归一化会落不到同一条目。
+     */
+    fun normalizeSearchQuery(query: String): String {
+        if (query.isEmpty()) return ""
+        val buf = StringBuilder()
+        var i = 0
+        while (i < query.length) {
+            val c = query[i]
+            val rune: Int = if (Character.isHighSurrogate(c) && i + 1 < query.length &&
+                Character.isLowSurrogate(query[i + 1])
+            ) {
+                val cp = Character.toCodePoint(c, query[i + 1])
+                i += 2
+                cp
+            } else {
+                i++
+                c.code
+            }
+            if (rune < 0x80) {
+                // 控制字符（保留普通空格）跳过
+                if (rune < 0x20 && rune != 0x20) continue
+                // 剥装饰性符号（不动字母/数字/空格/连字符/句点）
+                if (rune in DECORATIVE_ASCII) continue
+                buf.appendCodePoint(rune)
+                continue
+            }
+            // 全角空格 → 半角空格
+            if (rune == 0x3000) {
+                buf.append(' ')
+                continue
+            }
+            // 全角 ASCII 可打印区 0xFF01..0xFF5E → 半角 0x21..0x7E（符号同样剥掉）
+            if (rune in 0xFF01..0xFF5E) {
+                val ascii = rune - 0xFEE0
+                if (ascii in DECORATIVE_ASCII) continue
+                buf.appendCodePoint(ascii)
+                continue
+            }
+            when (rune) {
+                0xFF0C -> buf.append(',')
+                0x3002 -> buf.append('.')
+                0xFF1F, 0xFF01 -> {}
+                0xFF1A -> buf.append(':')
+                0xFF1B -> buf.append(';')
+                0x200B, 0x200C, 0x200D, 0xFEFF, 0x2060 -> {}
+                in 0x1F300..0x1FAFF, in 0x2600..0x27BF,
+                in 0x1F000..0x1F1FF, in 0x1F200..0x1F2FF -> {}
+                else -> buf.appendCodePoint(rune)
+            }
+        }
+        return buf.toString()
+            .replace(Regex("\\s+"), " ")
+            .lowercase()
+            .trim()
+    }
+
+    private val DECORATIVE_ASCII = intArrayOf(
+        0x21, 0x3F, 0x27, 0x22, 0x26, 0x2B, 0x28, 0x29, 0x2A, 0x23,
+        0x40, 0x7E, 0x5E, 0x60, 0x7C, 0x5C, 0x2F, 0x3C, 0x3E, 0x3D,
+    )
 }
