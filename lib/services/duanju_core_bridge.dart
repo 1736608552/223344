@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:luna_tv/danmaku/models/danmaku_comment.dart';
 import 'package:luna_tv/danmaku/models/hongguo_danmaku_emojis.dart';
 import 'package:luna_tv/services/diary_service.dart';
+import 'package:luna_tv/services/hongguo_v5_signer.dart';
 
 /// 短剧播放计划与CENC解密包模型 (100%对齐红果鉴)
 class DuanjuPlaybackPlan {
@@ -1712,33 +1713,6 @@ class DuanjuCoreBridge {
     final (devId, iid) = await _getHongguoDeviceIdentityAsync();
     for (int attempt = 0; attempt < 2; attempt++) {
       try {
-        final now = DateTime.now().add(Duration(milliseconds: attempt * 200));
-        final q = <String, String>{
-          'aid': '8662',
-          'app_name': 'novelread',
-          // 2026-12-05: 红果已切 7.4.5.32；旧 7.3.5.32 的 video_detail 只回前 3 集。
-          'version_code': '74532',
-          'version_name': '7.4.5.32',
-          'manifest_version_code': '74532',
-          'update_version_code': '74532',
-          'channel': 'update_64',
-          'device_platform': 'android',
-          'os': 'android',
-          'ssmix': 'a',
-          'device_type': '23049RAD8C',
-          'device_brand': 'Redmi',
-          'language': 'zh',
-          'os_api': '34',
-          'os_version': '14',
-          'resolution': '1080*2400',
-          'dpi': '440',
-          'ac': 'wifi',
-          'device_id': devId,
-          'iid': iid,
-          '_rticket': '${now.millisecondsSinceEpoch}',
-        };
-
-        final queryStr = q.entries.map((e) => '${e.key}=${e.value}').join('&');
         final payloadMap = {
           'series_id': cleanId,
           'biz_param': {
@@ -1751,26 +1725,33 @@ class DuanjuCoreBridge {
             'video_id_type': 1,
           },
         };
-        // 2026-12-05: 官方 App 的 video_detail 请求体是 gzip 压缩的，且 X-SS-STUB 取
-        // 压缩后字节的 MD5。未压缩 body 会被网关判为异常客户端，回 HTTP 200 空包。
-        final rawBody = utf8.encode(jsonEncode(payloadMap));
-        final bodyBytes = Uint8List.fromList(gzip.encode(rawBody));
-        final signHeaders = _signHongguo(queryStr, bodyBytes, now);
+        // 2026-12-02 起 `video_detail/v1` 只认 V5 信封（X-Khronos / X-Helios /
+        // X-Medusa，f21=369）+ gzip body。旧 `_signHongguo` 出的 X-Gorgon 信封
+        // 会被服务端静默回 `HTTP 200 + 空 body`，或者只回前 3 集试看。
+        // 这里走与 Android 原生 `HongguoStreamResolver.signVideoDetail` 完全一致的
+        // 21 字段序，Windows / macOS / Linux / iOS 因此第一次真正拿到全量分集。
+        final signer = await _hongguoV5Signer(devId, iid);
+        final signed = signer.videoDetail(
+          seriesId: cleanId,
+          payload: payloadMap,
+          deviceId: devId,
+          installId: iid,
+          cdid: await _getHongguoCdid(),
+        );
 
-        final uri = Uri.parse('https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?$queryStr');
         final resp = await http.post(
-          uri,
+          Uri.parse(signed.url),
           headers: {
-            'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
+            ...signed.headers,
+            'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
             'Accept': 'application/json',
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Encoding': 'gzip',
-            'X-XS-From-Web': '0',
-            'Sdk-Version': '2',
-            'Cookie': 'store-region=cn; store-region-src=fallback; install_id=$iid',
-            ...signHeaders,
+            'Cookie': _hongguoPersistentCookie.isNotEmpty
+                ? _hongguoPersistentCookie
+                : 'install_id=$iid; store-region=cn; store-region-src=did',
           },
-          body: bodyBytes,
+          body: signed.body,
         ).timeout(const Duration(seconds: 12));
 
         if (resp.statusCode == 200) {
@@ -1816,10 +1797,53 @@ class DuanjuCoreBridge {
 
   static const String _kHongguoDevIdKey = 'hongguo_unique_dev_id_v2';
   static const String _kHongguoIidKey = 'hongguo_unique_iid_v2';
+  static const String _kHongguoCdidKey = 'hongguo_unique_cdid_v2';
   static const Set<String> _kHongguoBlacklist = {'3748291048294829104', '0'};
 
   static String _hongguoPersistentDevId = '';
   static String _hongguoPersistentIid = '';
+  static String _hongguoCdidCache = '';
+
+  /// 红果 V5 信封要求的 `cdid`（服务端拿它参与 `X-Medusa` 指纹重算）。
+  ///
+  /// Kotlin 侧由 `VendorConstants.cdid` 持久化一个 UUID，Dart 侧没有那层存储，
+  /// 所以这里用独立的 SharedPreferences key 自己存一份；**不能**每次请求现生成，
+  /// 否则同一个 device_id 会不断换 cdid，直接被判异常客户端。
+  static Future<String> _getHongguoCdid() async {
+    if (_hongguoCdidCache.isNotEmpty) return _hongguoCdidCache;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      var cdid = prefs.getString(_kHongguoCdidKey) ?? '';
+      if (cdid.isEmpty) {
+        cdid = _randomUuidV4();
+        await prefs.setString(_kHongguoCdidKey, cdid);
+      }
+      _hongguoCdidCache = cdid;
+      return cdid;
+    } catch (_) {
+      _hongguoCdidCache = _randomUuidV4();
+      return _hongguoCdidCache;
+    }
+  }
+
+  /// 取进程级 V5 签名器（身份三元组变了会自动重建）。
+  static Future<HongguoV5Signer> _hongguoV5Signer(
+    String devId,
+    String iid,
+  ) async {
+    final cdid = await _getHongguoCdid();
+    return HongguoV5Signer.obtain(
+      deviceId: devId,
+      installId: iid,
+      cdid: cdid,
+    );
+  }
+
+  /// 设备身份换发后必须一起丢掉签名器，否则 `X-Medusa` 里还是旧指纹。
+  static void _invalidateHongguoV5Signer() {
+    HongguoV5Signer.reset();
+    _hongguoCdidCache = '';
+  }
 
   static String _generateUnique16Id() {
     final rnd = math.Random();
@@ -2084,61 +2108,25 @@ class DuanjuCoreBridge {
   }) async {
     for (int attempt = 0; attempt < 2; attempt++) {
       try {
-        final now = DateTime.now().add(Duration(milliseconds: attempt * 200));
         if (attempt > 0 && !Platform.isAndroid) {
           _refreshHongguoDeviceIdentity();
+          _invalidateHongguoV5Signer();
         }
         final (devId, iid) = await _getHongguoDeviceIdentityAsync();
-        final q = <String, String>{
-          'aid': '8662',
-          'app_name': 'novelread',
-          'version_code': '73532',
-          'version_name': '7.3.5.32',
-          'manifest_version_code': '73532',
-          'update_version_code': '73532',
-          'channel': 'update_64',
-          'device_platform': 'android',
-          'os': 'android',
-          'ssmix': 'a',
-          'device_type': '23049RAD8C',
-          'device_brand': 'Redmi',
-          'language': 'zh',
-          'os_api': '34',
-          'os_version': '14',
-          'resolution': '1080*2400',
-          'dpi': '440',
-          'ac': 'wifi',
-          'device_id': devId,
-          'iid': iid,
-          '_rticket': '${now.millisecondsSinceEpoch}',
-        };
+        final cdid = await _getHongguoCdid();
+        final signer = await _hongguoV5Signer(devId, iid);
 
-        final queryStr = q.entries.map((e) => '${e.key}=${e.value}').join('&');
-        final payloadMap = {
-          'biz_param': {
-            'detail_page_version': 0,
-            'device_level': 3,
-            'disable_digg_stat': false,
-            'need_all_video_definition': true,
-            'need_mp4_align': false,
-            'use_os_player': false,
-            'use_server_dns': false,
-            'video_platform': 1024,
-          },
-          'dr_scene': 'preload',
-          'mixed_video_id_map': {
-            '1004': [videoId],
-          },
-        };
-        final bodyBytes = Uint8List.fromList(utf8.encode(jsonEncode(payloadMap)));
-        final signHeaders = _signHongguo(queryStr, bodyBytes, now);
-
-        // 官方 App 正式播放接口 (preload 与 v1 双通道协同轮询，彻底攻克第 4 集及之后播放受阻)
-        final playEndpoints = [
-          'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/preload/v1/?$queryStr',
-          'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/preload/v1/?$queryStr',
-          'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/?$queryStr',
-          'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/v1/?$queryStr',
+        // 官方 App 正式播放接口。2026-12-02 起这条链路也只认 V5 信封：
+        // `multi_video_model/player/v1` 是 dex 里的主入口，`preload/v1` 与
+        // `multi_video_model/v1` 作为容灾轮询（b/a 双域名各一份）。
+        // 每个 endpoint 都要单独签一次 —— query 里的 `_rticket` 是签名循环
+        // 挑出来的（要满足 branch 12 的取模条件），复用同一个 query 换域名
+        // 会让服务端重算失败。
+        final playEndpoints = <String>[
+          'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1',
+          'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/preload/v1',
+          'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1',
+          'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1',
         ];
 
         final cookieHeader = _hongguoPersistentCookie.isNotEmpty
@@ -2148,19 +2136,24 @@ class DuanjuCoreBridge {
         http.Response? resp;
         for (final ep in playEndpoints) {
           try {
-            final uri = Uri.parse(ep);
+            final signed = signer.playback(
+              base: ep,
+              vid: videoId,
+              deviceId: devId,
+              installId: iid,
+              cdid: cdid,
+            );
             final r = await http.post(
-              uri,
+              Uri.parse(signed.url),
               headers: {
-                'User-Agent': 'com.phoenix.read/7.3.5.32 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
+                ...signed.headers,
+                'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
                 'Accept': 'application/json',
                 'Content-Type': 'application/json; charset=utf-8',
-                'X-XS-From-Web': '0',
-                'Sdk-Version': '2',
+                'Content-Encoding': 'gzip',
                 'Cookie': cookieHeader,
-                ...signHeaders,
               },
-              body: bodyBytes,
+              body: signed.body,
             ).timeout(const Duration(seconds: 8));
             if (r.statusCode == 200 && r.body.isNotEmpty) {
               final test = jsonDecode(r.body);
@@ -2321,6 +2314,14 @@ class DuanjuCoreBridge {
   }
 
   /// 字节跳动红果 App 请求签名计算 (X-Gorgon, X-Khronos, X-SS-STUB)
+  ///
+  /// **这是 2026-12-02 之前的旧信封，服务端已经不认了**（`video_detail/v1` 与
+  /// `multi_video_model/*` 都回 `200 + 空 body`）。现在两条链路都走
+  /// [HongguoV5Signer]；本函数保留下来有两个用处：
+  ///   1. 作为 V5 的对照实现，排查「签名对了但网关还是空包」时能快速二分；
+  ///   2. 万一 V5 再次改版需要临时回滚，改一行调用即可，不必从 git 历史里翻。
+  /// 因此这里显式忽略 unused_element，别当成死代码删掉。
+  // ignore: unused_element
   static Map<String, String> _signHongguo(String queryString, Uint8List? body, DateTime now) {
     final timestamp = now.millisecondsSinceEpoch ~/ 1000;
     final queryHash = md5.convert(utf8.encode(queryString)).bytes;

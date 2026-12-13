@@ -1,5 +1,81 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.27 (2026-12-13)
+
+### PC / iOS 短剧零可用：V5 签名只有 Kotlin 实现，Dart 侧停在旧信封
+
+现象：Android / TV / 车机都能正常播，Windows / macOS / Linux 点开一集就黑屏，iOS 同款。
+日志里 `video_detail` 拿不到集数，`multi_video_model` 拿到 `HTTP 200` 但 `len=0`。
+
+**根因（两层）**
+
+1. `lib/services/duanju_core_bridge.dart` 的 `_signHongguo()` 只出旧信封
+   （`X-Gorgon` / `X-Khronos` / `X-SS-STUB`）。2026-12-02 起服务端只认 V5
+   （`X-Khronos` / `X-Helios` / `X-Medusa`，`f21=369`，`74532` / `7.4.5.32`），
+   旧信封一律 `200 + 空 body`，或只回前 3 集试看。
+2. V5 签名只存在于 `android/` 与 `tv/` 的 `Signer.kt`，通过 MethodChannel 调用。
+   `ios/Runner/AppDelegate.swift` 里没有任何 `hongguo_resolver` 注册，
+   桌面端也没有 `libduanju_core.so`，所以这两类平台连「旧信封」都是靠 Dart 硬算的，
+   升级无路可走。
+
+**改法**
+
+- 新增 `lib/hongguo/`（8 个文件，1:1 移植自 `Signer.kt` 962 行）：
+  `bytes` / `sm3` / `md5` / `aes` / `aes_v3` / `vendor_constants` / `signer` / `hongguo_client`。
+  全部纯 Dart，无平台依赖，Windows / macOS / Linux / iOS 通用。
+- 新增 `lib/services/hongguo_v5_signer.dart`：V5 门面，暴露
+  `videoDetail()` / `playback()` / `singleModel()` 三条链路，并把三套字段序
+  （21 / 14 / 39 项）固化成常量。
+- `lib/services/duanju_core_bridge.dart`：
+  - `_fetchHongguoAppEpisodeVids` 切到 V5（21 字段序 + gzip body + `Content-Encoding: gzip`），
+    UA 同步为 `com.phoenix.read/74532 ... PGT-AN10`。
+  - `_fetchHongguoAppPlaybackPlan` 切到 V5，endpoint 改为
+    `multi_video_model/player/v1`（主）+ `preload/v1`（容灾）+ `multi_video_model/v1`（兜底），
+    **每个 endpoint 单独签一次**（`_rticket` 是签名循环挑出来的，换域名复用同一个 query 会验签失败）。
+  - 新增 `_getHongguoCdid()`：`cdid` 持久化到 `hongguo_unique_cdid_v2`。V5 的
+    `X-Medusa` 会把 `cdid` 编进设备指纹，每次现生成等于每次换设备，风控必中。
+  - 新增 `_invalidateHongguoV5Signer()`：身份重置换发后连带丢掉签名器。
+  - `_signHongguo()` 保留但加 `// ignore: unused_element`，作为 V5 的对照实现与快速回滚点。
+- 新增 `test/hongguo_v5_verify.dart`：39 条黄金向量回归。
+- 新增 `docs/hongguo-v5-dart-port.md`：字段序表 + 8 条移植坑 + 维护提示。
+- `pubspec.yaml`：`2.9.26+20954` → `2.9.27+20955`。
+
+**验证（两层）**
+
+```bash
+dart run test/hongguo_v5_verify.dart   # 离线黄金向量，期望：通过 39 / 39
+dart run tool/hongguo_v5_probe.dart    # 联网端到端，Linux 实跑
+```
+
+黄金向量的期望值来自一份独立转写的 Node 实现（OpenSSL 的 SM3 / MD5 / AES-128-CBC 作底座），
+不是从本实现反推，覆盖 `AesV3` 四分支、`playbackV5AES`、负 nonce 的 64 位运算、
+Argus 已注册/未注册两条路径。移植过程中它抓到一个真实 bug：`md5.dart` 的长度字段写成了大端
+（SM3 是大端、MD5 是小端），表现为只有 `MD5("")` 通过。
+
+端到端探针 2026-12-13 在 Linux 上的实测：
+
+```
+[probe] 注册成功 device_id=2882240507037386 iid=2882240507041482
+[probe] HTTP 200 len=65846
+[probe] code=0 episodes=84
+[probe] playback[player/v1]  code=0 档位=5 有主地址=5 有spade_a=5
+[probe] playback[preload/v1] code=0 档位=5 有主地址=5 有spade_a=5
+```
+
+84 集全量 + 5 档清晰度 + 每档 `spade_a`（CENC 密钥），全部由纯 Dart 签名拿到，无任何 Kotlin 层。
+另一个必须记住的判定点：`video_detail` 用随机 device_id 也能过，但 `multi_video_model/*` 取流
+对未注册身份一律 `200 + len=0`（列表有 84 集、点开黑屏），所以 `_registerHongguoDeviceViaHttp`
+那一步不能省。
+
+**刻意不动的部分**
+
+- Android / TV / 车机继续走原生 Kotlin 通道（通道 1 优先级不变），Dart 实现只在
+  MethodChannel 不可用时接管，两边输出应逐字节一致（同一份算法，`f21=369`、`74532` 对齐）。
+- `singleModel()`（`video_model/v1`）只作为可用 API 保留，未接进轮询。它用的是 73932 指纹，
+  与主链路 74532 不一致，放前面会触发「版本混搭」判定。
+
+---
+
 ## v2.8.25 (2026-12-06)
 
 ### TV / 车机端补齐红果修复：v2.8.24 只修了手机端，TV 与车机仍在用旧信封拿 3 集
