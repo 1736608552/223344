@@ -55,7 +55,7 @@ object SearchService {
     // 整轮取 8s 而非 6s，是给「精品短剧」专网源留余量——它和常规源共享同一个总预算。
     private const val SEARCH_TIMEOUT_MS = 8000L
     private const val SINGLE_SOURCE_TIMEOUT_MS = 6000L
-    private const val SSE_CONNECT_TIMEOUT_MS = 15000
+    private const val SSE_CONNECT_TIMEOUT_MS = 6000
 
     // ★ v2.9.17：短剧单独计时，不再和采集源共用同一个 8s 总预算。
     //
@@ -173,11 +173,16 @@ object SearchService {
 
     /**
      * 本地搜索（并发搜索所有常规资源 + 独立精品短剧源）
+     *
+     * @param skipShortDrama 服务端聚合降级回退时置 true：短剧那一路已经跑过了，
+     *   不再重复请求红果接口。
      */
-    private suspend fun localSearch(query: String) = coroutineScope {
+    private suspend fun localSearch(query: String, skipShortDrama: Boolean = false) = coroutineScope {
         try {
             // 获取搜索资源列表并排除普通站内的短剧专站
+            val tResList0 = android.os.SystemClock.elapsedRealtime()
             val allResources = org.moontechlab.selenetv.data.Repositories.sources().getSearchResources()
+            Log.d(TAG, "源列表耗时 ${android.os.SystemClock.elapsedRealtime() - tResList0}ms，共 ${allResources.size} 源")
             val resources = allResources.filter { !it.disabled && !isShortDramaResource(it) }
 
             if (resources.isEmpty()) {
@@ -206,7 +211,7 @@ object SearchService {
             //   旧写法：tasks.add(async { searchShortDramaResource(query) }) 然后
             //   一起 awaitAll() 在同一个 withTimeout(8s) 内 —— 红果接口慢 1s 就
             //   挤掉整个预算，超时后 handleTimeout() 直接发 Error，采集源结果也废了。
-            val shortDramaJob = launch { searchShortDramaResource(query) }
+            val shortDramaJob = if (skipShortDrama) null else launch { searchShortDramaResource(query) }
 
             // 设置超时（只约束采集源）
             val searchWithTimeout = async {
@@ -222,14 +227,14 @@ object SearchService {
                 searchWithTimeout.await()
             } catch (e: TimeoutCancellationException) {
                 handleTimeout()
-                shortDramaJob.cancel()
+                shortDramaJob?.cancel()
                 return@coroutineScope
             }
 
             // 采集源已定格：短剧最多再等 4.5s（它自带 connect/read 超时，这里只是
             // 不让它把「搜索结果已出齐」这件事拖住）。超时就放弃，不报错。
-            withTimeoutOrNull(SHORT_DRAMA_WAIT_MS) { shortDramaJob.join() }
-            shortDramaJob.cancel()
+            withTimeoutOrNull(SHORT_DRAMA_WAIT_MS) { shortDramaJob?.join() }
+            shortDramaJob?.cancel()
 
             // 发送完成事件
             _eventFlow.emit(
@@ -420,21 +425,21 @@ object SearchService {
             call.execute().use { resp ->
                 val code = resp.code
                 if (code == 401) {
+                    // 服务端登录态失效：提示一下，但**不能让整页没源** —— 降级 TV 直连继续搜。
+                    // 短剧那一路已跑过（结果已 emit），回退时置 skipShortDrama 避免重复请求。
                     withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-                    _eventFlow.emit(SearchEvent.Error("登录状态失效，请重新登录"))
-                    _eventFlow.emit(SearchEvent.Complete)
-                    _isSearching = false
+                    _eventFlow.emit(SearchEvent.Error("服务端登录已失效，已改用 TV 直连"))
+                    Log.w(TAG, "服务端聚合 401，降级 TV 直连搜索")
+                    shortDramaJob.cancel()
+                    localSearch(query, skipShortDrama = true)
                     return@withContext
                 }
                 if (code < 200 || code >= 300) {
+                    // v2.9.40：服务端聚合不可用时降级 TV 直连，而不是原地报错收工。
                     withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-                    val msg = if (code == 404)
-                        "服务端不支持流式聚合搜索，请检查后端版本"
-                    else
-                        "服务端搜索失败 ($code)"
-                    _eventFlow.emit(SearchEvent.Error(msg))
-                    _eventFlow.emit(SearchEvent.Complete)
-                    _isSearching = false
+                    Log.w(TAG, "服务端聚合不可用 (code=$code)，降级 TV 直连搜索")
+                    shortDramaJob.cancel()
+                    localSearch(query, skipShortDrama = true)
                     return@withContext
                 }
 
@@ -538,10 +543,12 @@ object SearchService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // v2.9.40：连接超时 / 服务端不可达 / SSE 中断 —— 一律降级 TV 直连，
+            //   旧行为是直接 emit Error 收工，用户看到的就是「转圈很久，最后一个源都没有」。
             withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-            _eventFlow.emit(SearchEvent.Error("服务端搜索异常: ${e.message}"))
-            _eventFlow.emit(SearchEvent.Complete)
-            _isSearching = false
+            Log.w(TAG, "服务端聚合异常（${e.message}），降级 TV 直连搜索")
+            shortDramaJob.cancel()
+            localSearch(query, skipShortDrama = true)
         } finally {
             try { call?.cancel() } catch (_: Exception) {}
             _serverCall = null

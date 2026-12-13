@@ -460,4 +460,43 @@ object ApiService {
             throw ApiException("响应数据解析失败: ${e.message}", 200)
         }
     }
+
+    /**
+     * v2.9.40：带短超时的源列表拉取 —— 专给**搜索路径**用。
+     *
+     * 旧实现在搜索协程里直接调 [getSearchResources]，而它走的是 30s 超时的 [apiClient]。
+     * 服务端慢 / 不通时，整个搜索在这一步被卡住最多 30 秒，一个源都不出 ——
+     * 用户看到的就是「一直转圈、很久才出源」，且与 DoH 开关无关。
+     * 源列表是「有本地备份、晚一点到也无所谓」的数据，绝不该阻塞搜索首帧。
+     */
+    fun getSearchResourcesFast(timeoutMs: Long = 4_000L): List<SearchResource> {
+        val url = buildUrl("/api/search/resources")
+        val fast = apiClient.newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .get()
+        val cookies = getCookies()
+        if (cookies.isNotBlank()) builder.header("Cookie", cookies)
+        fast.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw ApiException("获取源列表失败 (${resp.code})", resp.code)
+            }
+            val text = resp.body?.string().orEmpty()
+            if (text.isBlank()) throw ApiException("源列表返回空响应", 200)
+            val list = try {
+                json.decodeFromString<List<SearchResource>>(text)
+            } catch (e: Exception) {
+                throw ApiException("源列表解析失败: ${e.message}", 200)
+            }
+            if (list.isNotEmpty()) {
+                org.moontechlab.selenetv.data.local.LocalStore.saveServerSourcesBackup(list)
+            }
+            return list
+        }
+    }
 }
