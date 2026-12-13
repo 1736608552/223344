@@ -64,6 +64,7 @@ import org.moontechlab.selenetv.screen.player.PlayerLaunch
 import org.moontechlab.selenetv.screen.player.PlayerScreen
 import org.moontechlab.selenetv.data.Repositories
 import org.moontechlab.selenetv.service.ApiResponse
+import org.moontechlab.selenetv.service.ApiService
 import org.moontechlab.selenetv.service.AppDataService
 import org.moontechlab.selenetv.service.BangumiService
 import org.moontechlab.selenetv.service.ContentFilterService
@@ -344,6 +345,52 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                     withTimeoutOrNull(1_500) { snapshotFlow { anchorYearSettled }.first { it } }
                         ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（1.5s），降级用列表年份 ${entry.year} 开搜")
                 }
+
+                // ★ v2.9.43：详情页源搜索主路改走 /api/search 全量聚合 —— 对齐网页端/手机端。
+                //
+                //   网页端与手机端播放页（详情页点开剧集后的源列表）从来不用 SSE：
+                //   一次 `GET /api/search?q=` 拿后端聚合好的全量结果，<5 源时带时间戳
+                //   绕过 Vercel 边缘缓存重取一次（后端会把「部分采集站 15s 内没返回」的
+                //   残缺结果也标 2h public 缓存，之后所有人搜同一部片都只有那几条源）。
+                //   TV 端此前只有 SSE 逐源流这一条路，这就是「手机/网页端快而准、
+                //   TV 又慢源又少」的结构性差异。
+                //
+                //   判定体一行不碰：REST 拿到的全量结果仍逐条过 accept() + ContentFilter，
+                //   与 SSE 路径走完全同一条过滤链；<5 源时才回退到下面的 SSE 流式补搜。
+                var restAccepted = 0
+                suspend fun ingestAggregated(bypassCache: Boolean) {
+                    val batch = runCatching {
+                        ApiService.fetchAggregatedSearch(query, bypassCache = bypassCache)
+                    }.getOrNull().orEmpty()
+                    if (batch.isEmpty()) {
+                        Log.w("DetailSource", "/api/search ${if (bypassCache) "绕缓存重取" else "首取"}为空/失败")
+                        return
+                    }
+                    val accepted = batch
+                        .filter { accept(it) }
+                        .filter { !ContentFilterService.shouldFilter(it.typeName) }
+                    Log.d(
+                        "DetailSource",
+                        "/api/search${if (bypassCache) "（绕缓存）" else ""} 原始=${batch.size} " +
+                            "过闸=${accepted.size} 关键词=\"$query\"",
+                    )
+                    if (accepted.isNotEmpty()) {
+                        restAccepted = accepted.size
+                        rawResults = SearchService.deduplicateResults(rawResults + accepted)
+                    }
+                }
+                ingestAggregated(bypassCache = false)
+                if (restAccepted < 5) ingestAggregated(bypassCache = true)
+
+                // 历史入口：直取的 source+id 还没进结果时不提前收尾，
+                //   继续走 SSE 补搜 —— collect 的 Complete 分支里有第二步直取兜底。
+                val historySatisfied = entry !is DetailEntry.History ||
+                    rawResults.any { it.source == entry.source && it.id == entry.id }
+                if (restAccepted >= 5 && historySatisfied) {
+                    state = state.copy(sourcesComplete = true)
+                    return@LaunchedEffect
+                }
+
                 SearchService.eventFlow
                     .onSubscription {
                         scope.launch(Dispatchers.IO) { SearchService.startSearch(query) }
