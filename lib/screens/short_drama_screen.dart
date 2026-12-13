@@ -13,9 +13,7 @@ import 'package:luna_tv/services/diary_service.dart';
 // v2.7.98: 短剧站内搜索弹窗已删除 (统一进全局搜索), 顺手清掉随之失效的
 //   cached_network_image / luna_cache_manager / short_drama_service 导入
 //   和重复的 theme_service 导入.
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:luna_tv/services/user_data_service.dart';
-import 'package:luna_tv/services/luna_cache_manager.dart';
 import 'package:luna_tv/services/short_drama_direct_service.dart';
 import 'package:luna_tv/services/theme_service.dart';
 import 'package:luna_tv/widgets/short_drama_card.dart';
@@ -571,97 +569,45 @@ class _ShortDramaScreenState extends State<ShortDramaScreen> {
     );
   }
 
-  /// 构建顶部标题（独立短剧搜索入口，不混入常规影视搜索）
+  /// 构建顶部标题
+  ///
+  /// v2.7.98: 头部不再挂「日记」「搜索短剧」两个按钮 —— 用户要求短剧搜索
+  ///   统一并进全局搜索 (红果源在那边标「精品短剧」), 页内独立搜索弹窗是
+  ///   重复入口, 一并去掉. 诊断/日记面板没删, 长按标题仍可唤出.
   Widget _buildHeader() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 20, 16, 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              GestureDetector(
-                onLongPress: _showGlobalDiagnosticSheet,
-                child: Text(
-                  '短剧',
-                  style: FontUtils.poppins(
-                    context,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w600,
-                    color: Theme.of(context).textTheme.titleLarge?.color,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              SizedBox(
-                height: 20, // 固定高度确保一致性
-                child: Text(
-                  '精彩短剧，一刷到底',
-                  style: FontUtils.poppins(
-                    context,
-                    fontSize: 14,
-                    color: Theme.of(context).textTheme.bodySmall?.color,
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          InkWell(
-            onTap: _showShortDramaSearchSheet,
-            borderRadius: BorderRadius.circular(20),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                color: isDark
-                    ? Colors.white.withOpacity(0.1)
-                    : Colors.black.withOpacity(0.06),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isDark
-                      ? Colors.white.withOpacity(0.14)
-                      : Colors.black.withOpacity(0.08),
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(
-                    Icons.search_rounded,
-                    size: 16,
-                    color: Color(0xFF22C55E),
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    '搜短剧',
-                    style: FontUtils.poppins(
-                      context,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: Theme.of(context).textTheme.bodyMedium?.color,
-                    ),
-                  ),
-                ],
+          // v2.7.97: 去掉右上角「日记」按钮 (用户要求, 页面头部只留搜索入口).
+          //   诊断/日记面板能力没删 — 改为长按标题触发, 排障时仍可取出
+          //   原生诊断报告 + Flutter 短剧日记 + Android 底层日志.
+          GestureDetector(
+            onLongPress: _showGlobalDiagnosticSheet,
+            child: Text(
+              '短剧',
+              style: FontUtils.poppins(context,
+                fontSize: 28,
+                fontWeight: FontWeight.w600,
+                color: Theme.of(context).textTheme.titleLarge?.color,
               ),
             ),
           ),
+          const SizedBox(height: 4),
+          SizedBox(
+            height: 20, // 固定高度确保一致性
+            child: Text(
+              '精彩短剧，一刷到底',
+              style: FontUtils.poppins(context,
+                fontSize: 14,
+                color: Theme.of(context).textTheme.bodySmall?.color,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
         ],
-      ),
-    );
-  }
-
-  /// 打开专属精品短剧搜索弹窗（独立于常规搜索与电视剧/电影/动漫/综艺）
-  void _showShortDramaSearchSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => _ShortDramaSearchSheet(
-        onDramaTap: _onDramaTap,
       ),
     );
   }
@@ -1170,253 +1116,5 @@ class _ShortDramaScreenState extends State<ShortDramaScreen> {
     }
 
     return const SizedBox(height: 50);
-  }
-}
-
-/// 精品短剧独立搜索弹窗（只检索红果精品短剧源，不混入常规影视）
-class _ShortDramaSearchSheet extends StatefulWidget {
-  final ValueChanged<ShortDrama> onDramaTap;
-
-  const _ShortDramaSearchSheet({required this.onDramaTap});
-
-  @override
-  State<_ShortDramaSearchSheet> createState() => _ShortDramaSearchSheetState();
-}
-
-class _ShortDramaSearchSheetState extends State<_ShortDramaSearchSheet> {
-  final TextEditingController _controller = TextEditingController();
-  final FocusNode _focusNode = FocusNode();
-  bool _isSearching = false;
-  bool _hasSearched = false;
-  String? _searchError;
-  List<ShortDrama> _searchResults = const [];
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
-    });
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    _focusNode.dispose();
-    super.dispose();
-  }
-
-  Future<void> _doSearch() async {
-    final q = _controller.text.trim();
-    if (q.isEmpty) return;
-    _focusNode.unfocus();
-    setState(() {
-      _isSearching = true;
-      _hasSearched = true;
-      _searchError = null;
-      _searchResults = const [];
-    });
-    try {
-      final results = await ShortDramaDirectService.searchDramas(q)
-          .timeout(const Duration(seconds: 15), onTimeout: () => const []);
-      if (!mounted) return;
-      setState(() {
-        _searchResults = results;
-        _isSearching = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _searchError = '搜索短剧失败: $e';
-        _isSearching = false;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final sheetHeight = MediaQuery.of(context).size.height * 0.82;
-    return Container(
-      height: sheetHeight,
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF18181B) : Colors.white,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      child: Column(
-        children: [
-          Container(
-            margin: const EdgeInsets.only(top: 10, bottom: 8),
-            width: 38,
-            height: 4,
-            decoration: BoxDecoration(
-              color: isDark ? Colors.white24 : Colors.black12,
-              borderRadius: BorderRadius.circular(2),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    textInputAction: TextInputAction.search,
-                    onSubmitted: (_) => _doSearch(),
-                    decoration: InputDecoration(
-                      hintText: '搜索精品短剧（仅限短剧专库）',
-                      prefixIcon: const Icon(Icons.search_rounded,
-                          color: Color(0xFF22C55E)),
-                      filled: true,
-                      fillColor: isDark
-                          ? Colors.white.withOpacity(0.08)
-                          : Colors.grey[100],
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                ElevatedButton(
-                  onPressed: _isSearching ? null : _doSearch,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF22C55E),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 12),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                  child: const Text('搜索'),
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: _isSearching
-                ? const Center(child: PulsingDotsIndicator())
-                : _searchError != null
-                    ? Center(
-                        child: Text(
-                          _searchError!,
-                          style: const TextStyle(color: Colors.redAccent),
-                        ),
-                      )
-                    : _hasSearched && _searchResults.isEmpty
-                        ? Center(
-                            child: Text(
-                              '未找到相关短剧，换个关键词试试',
-                              style: TextStyle(
-                                color: isDark ? Colors.white38 : Colors.grey,
-                              ),
-                            ),
-                          )
-                        : !_hasSearched
-                            ? Center(
-                                child: Text(
-                                  '仅搜索独立的「精品短剧」官方原画片库',
-                                  style: TextStyle(
-                                    color:
-                                        isDark ? Colors.white38 : Colors.grey,
-                                  ),
-                                ),
-                              )
-                            : ListView.separated(
-                                padding: const EdgeInsets.all(16),
-                                itemCount: _searchResults.length,
-                                separatorBuilder: (_, __) =>
-                                    const Divider(height: 16),
-                                itemBuilder: (context, index) {
-                                  final d = _searchResults[index];
-                                  return ListTile(
-                                    contentPadding: EdgeInsets.zero,
-                                    leading: ClipRRect(
-                                      borderRadius: BorderRadius.circular(6),
-                                      child: CachedNetworkImage(
-                                        imageUrl: UserDataService
-                                            .buildShortDramaImageUrl(d.cover),
-                                        cacheManager:
-                                            LunaCacheManager.instance,
-                                        width: 48,
-                                        height: 64,
-                                        fit: BoxFit.cover,
-                                        placeholder: (context, url) =>
-                                            Container(
-                                          width: 48,
-                                          height: 64,
-                                          color: isDark
-                                              ? Colors.white12
-                                              : Colors.grey[200],
-                                        ),
-                                        errorWidget: (context, url, error) =>
-                                            Container(
-                                          width: 48,
-                                          height: 64,
-                                          color: isDark
-                                              ? Colors.white12
-                                              : Colors.grey[200],
-                                          child:
-                                              const Icon(Icons.movie, size: 24),
-                                        ),
-                                      ),
-                                    ),
-                                    title: Text(
-                                      d.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                          fontWeight: FontWeight.w600),
-                                    ),
-                                    subtitle: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          '共 ${d.episodeCount > 0 ? d.episodeCount : 80} 集 · 精品短剧官方原画',
-                                          style: const TextStyle(
-                                            fontSize: 12,
-                                            color: Color(0xFF22C55E),
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                        ),
-                                        if (d.description.isNotEmpty) ...[
-                                          const SizedBox(height: 2),
-                                          Text(
-                                            d.description,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: isDark
-                                                  ? Colors.white54
-                                                  : Colors.black45,
-                                            ),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                    trailing: const Icon(
-                                      Icons.play_circle_fill_rounded,
-                                      color: Color(0xFF22C55E),
-                                      size: 30,
-                                    ),
-                                    onTap: () {
-                                      Navigator.pop(context);
-                                      widget.onDramaTap(d);
-                                    },
-                                  );
-                                },
-                              ),
-          ),
-        ],
-      ),
-    );
   }
 }

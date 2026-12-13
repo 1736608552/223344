@@ -57,6 +57,19 @@ object SearchService {
     private const val SINGLE_SOURCE_TIMEOUT_MS = 6000L
     private const val SSE_CONNECT_TIMEOUT_MS = 15000
 
+    // ★ v2.9.17：短剧单独计时，不再和采集源共用同一个 8s 总预算。
+    //
+    //   红果是**直连官方接口**（hongguoduanju.com），慢的时候一个请求就能吃掉
+    //   整轮预算；旧实现里 `withTimeout(8s) { tasks.awaitAll() }` 一旦超时就走
+    //   handleTimeout() → 只发 Error，把已经搜到的采集源结果也一起判死。
+    //   用户的体感就是「搜短剧名什么都没有」。
+    private const val SHORT_DRAMA_WAIT_MS = 4500L      // TV 直连：采集源结束后最多再等 4.5s
+    // ★ v2.9.17：服务端聚合收尾等待必须 >= 短剧自身的 readTimeout（ShortDramaService
+    //   搜索接口 4000/4500），否则会出现「短剧还在跑、等待窗口先到点、finally 把它 cancel 掉」
+    //   —— 短剧接口慢 1~2s 就必然丢结果，表现为「聚合搜不到短剧」而直连能搜到。
+    //   注意 join() 是「完成即返回」，提高上限不会让正常情况多等，只在短剧真的慢时才多等。
+    private const val SHORT_DRAMA_TAIL_WAIT_MS = 4500L // 服务端聚合：SSE 收尾前最多再等 4.5s
+
     private val sseClient by lazy {
         MediaHttp.httpClient.newBuilder()
             .connectTimeout(SSE_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
@@ -159,11 +172,11 @@ object SearchService {
     }
 
     /**
-     * 本地搜索（仅搜常规影视源，短剧源完全独立于短剧专区）
+     * 本地搜索（并发搜索所有常规资源 + 独立精品短剧源）
      */
     private suspend fun localSearch(query: String) = coroutineScope {
         try {
-            // 获取搜索资源列表并排除短剧专站
+            // 获取搜索资源列表并排除普通站内的短剧专站
             val allResources = org.moontechlab.selenetv.data.Repositories.sources().getSearchResources()
             val resources = allResources.filter { !it.disabled && !isShortDramaResource(it) }
 
@@ -173,7 +186,7 @@ object SearchService {
                 return@coroutineScope
             }
 
-            _totalSources = resources.size
+            _totalSources = resources.size + 1
             _completedSources.set(0)
 
             // 发送初始进度
@@ -188,7 +201,14 @@ object SearchService {
                 )
             )
 
-            // 设置超时
+            // ★ v2.9.17：短剧独立起一路，不再塞进采集源的 8s 预算里。
+            //
+            //   旧写法：tasks.add(async { searchShortDramaResource(query) }) 然后
+            //   一起 awaitAll() 在同一个 withTimeout(8s) 内 —— 红果接口慢 1s 就
+            //   挤掉整个预算，超时后 handleTimeout() 直接发 Error，采集源结果也废了。
+            val shortDramaJob = launch { searchShortDramaResource(query) }
+
+            // 设置超时（只约束采集源）
             val searchWithTimeout = async {
                 withTimeout(SEARCH_TIMEOUT_MS) {
                     // 并发搜索所有常规采集源
@@ -202,8 +222,14 @@ object SearchService {
                 searchWithTimeout.await()
             } catch (e: TimeoutCancellationException) {
                 handleTimeout()
+                shortDramaJob.cancel()
                 return@coroutineScope
             }
+
+            // 采集源已定格：短剧最多再等 4.5s（它自带 connect/read 超时，这里只是
+            // 不让它把「搜索结果已出齐」这件事拖住）。超时就放弃，不报错。
+            withTimeoutOrNull(SHORT_DRAMA_WAIT_MS) { shortDramaJob.join() }
+            shortDramaJob.cancel()
 
             // 发送完成事件
             _eventFlow.emit(
@@ -232,7 +258,7 @@ object SearchService {
      */
     private suspend fun searchSingleResource(resource: SearchResource, query: String) {
         try {
-            // 单个资源 6 秒超时，并过滤剔除混入的短剧条目
+            // 单个资源超时控制，过滤掉常规采集站内混入的短剧条目
             val rawResults = withTimeout(SINGLE_SOURCE_TIMEOUT_MS) {
                 DownstreamService.searchFromApi(resource, query)
             }
@@ -286,12 +312,52 @@ object SearchService {
     }
 
     /**
-     * 独立精品短剧搜索（专供短剧专区调用，绝不混入常规影视搜索）
+     * 搜索独立红果精品短剧专网源
      */
-    suspend fun searchShortDramaOnly(query: String): List<SearchResult> = withContext(Dispatchers.IO) {
-        val q = query.trim()
-        if (q.isEmpty()) return@withContext emptyList()
-        ShortDramaService.searchDramas(q)
+    private suspend fun searchShortDramaResource(
+        query: String,
+        reportProgress: Boolean = true,
+    ) {
+        try {
+            val dramaResults = ShortDramaService.searchDramas(query)
+            val completed =
+                if (reportProgress) _completedSources.incrementAndGet() else _completedSources.get()
+
+            if (dramaResults.isNotEmpty()) {
+                _eventFlow.emit(SearchEvent.Results(dramaResults))
+            }
+
+            if (reportProgress) {
+                _eventFlow.emit(
+                    SearchEvent.Progress(
+                        SearchProgress(
+                            totalSources = _totalSources,
+                            completedSources = completed,
+                            currentSource = "精品短剧",
+                            isComplete = false
+                        )
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "精品短剧搜索失败: ${e.message}")
+            if (reportProgress) {
+                val completed = _completedSources.incrementAndGet()
+                _eventFlow.emit(
+                    SearchEvent.Progress(
+                        SearchProgress(
+                            totalSources = _totalSources,
+                            completedSources = completed,
+                            currentSource = "精品短剧",
+                            isComplete = false,
+                            error = "精品短剧搜索失败"
+                        )
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -318,9 +384,20 @@ object SearchService {
     }
 
     /**
-     * 服务端聚合搜索（SSE 流式，经 MediaHttp 走 DohDns 解析，且剔除短剧源保持独立）
+     * 服务端聚合搜索（SSE 流式）
+     * 命中条件由调用方在 startSearch 中读 SearchOrigin 决定
      */
     private suspend fun serverAggregatedSearch(query: String) = withContext(Dispatchers.IO) {
+        // ★ v2.9.17：服务端聚合搜索（SSE）过去**完全没有短剧这一路** ——
+        //   而 `defaultSearchOrigin()` 的逻辑是「配了服务器地址就默认走服务端聚合」，
+        //   于是绝大多数联网 TV 用户的搜索结果里永远没有「精品短剧」。
+        //
+        //   红果短剧本来就是直连官方接口、不经过服务端聚合，所以这里单独并发补一路。
+        //   进度由服务端 SSE 报（totalSources 也只算采集源），短剧只补结果，
+        //   reportProgress=false 避免把进度条写成 1/0。
+        val shortDramaJob = launch {
+            searchShortDramaResource(query, reportProgress = false)
+        }
         var call: Call? = null
         try {
             val baseUrl = AppDataService.getServerUrlSync()
@@ -343,12 +420,14 @@ object SearchService {
             call.execute().use { resp ->
                 val code = resp.code
                 if (code == 401) {
+                    withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
                     _eventFlow.emit(SearchEvent.Error("登录状态失效，请重新登录"))
                     _eventFlow.emit(SearchEvent.Complete)
                     _isSearching = false
                     return@withContext
                 }
                 if (code < 200 || code >= 300) {
+                    withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
                     val msg = if (code == 404)
                         "服务端不支持流式聚合搜索，请检查后端版本"
                     else
@@ -430,6 +509,7 @@ object SearchService {
                                 )))
                             }
                             "complete" -> {
+                                withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
                                 _eventFlow.emit(SearchEvent.Progress(SearchProgress(
                                     totalSources = _totalSources,
                                     completedSources = _totalSources,
@@ -458,12 +538,14 @@ object SearchService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
             _eventFlow.emit(SearchEvent.Error("服务端搜索异常: ${e.message}"))
             _eventFlow.emit(SearchEvent.Complete)
             _isSearching = false
         } finally {
             try { call?.cancel() } catch (_: Exception) {}
             _serverCall = null
+            shortDramaJob.cancel()
         }
     }
 
