@@ -12,7 +12,7 @@ class MainActivity : FlutterActivity() {
     //   跟 [ImageHttpChannel] 平行, 自己写 channel 不用第三方 pub package.
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        ImageHttpChannel(flutterEngine.dartExecutor.binaryMessenger)
+        ImageHttpChannel(flutterEngine.dartExecutor.binaryMessenger, this)
         ApkInstallChannel(flutterEngine.dartExecutor.binaryMessenger, this)
         // v2.2.0+59: 屏幕常亮 channel — 播放视频时 Flutter 端调
         //   setKeepScreenOn(true) 阻止系统屏保, 离开播放页时

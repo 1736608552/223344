@@ -1638,7 +1638,8 @@ class UserDataService {
     if (_githubDataSourceCache == null) {
       final prefs = await SharedPreferences.getInstance();
       final stored = prefs.getString(_githubDataSourceKey);
-      if (stored == 'cdn' || stored == 'github_proxy' || stored == 'direct') {
+      if (stored != null &&
+          githubDataSourceOptions.any((opt) => opt.key == stored)) {
         _githubDataSourceCache = stored;
       } else {
         final proxy = _tmdbProxyDomainCache ?? '';

@@ -143,16 +143,19 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     BackHandler { onBack() }
 
-    // 入口接受规则
-    fun accept(result: SearchResult): Boolean = when (entry) {
-        is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
-        is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
-        // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
-        //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
-        //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
-        is DetailEntry.History ->
-            SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
-        is DetailEntry.SearchAggregate -> false
+    // 入口接受规则（常规影视入口严格隔离短剧源）
+    fun accept(result: SearchResult): Boolean {
+        if (result.isShortDrama) return false
+        return when (entry) {
+            is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
+            is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
+            // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
+            //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
+            //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
+            is DetailEntry.History ->
+                SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
+            is DetailEntry.SearchAggregate -> false
+        }
     }
 
     // 锚点自证统一走 SourceFilter.titlesLookSame（见 effect 0 的直取闸门与 5B 的末端自证）。
@@ -164,10 +167,17 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     // 1) 源获取：SearchAggregate 直接快照；其余启动搜索累积
     LaunchedEffect(entry) {
-        val dramaSourceFromSearch = (entry as? DetailEntry.SearchAggregate)?.agg?.originalResults?.firstOrNull {
-            it.source == "hongguo" || it.source == "shortdrama" || it.sourceName.contains("精品短剧")
+        val searchAggResults = (entry as? DetailEntry.SearchAggregate)?.agg?.originalResults
+        val dramaSourceFromSearch = if (searchAggResults != null &&
+            searchAggResults.isNotEmpty() &&
+            searchAggResults.all { it.isShortDrama }
+        ) {
+            searchAggResults.first()
+        } else {
+            null
         }
-        val isHistoryShortDrama = entry is DetailEntry.History && (entry.source == "hongguo" || entry.source == "shortdrama")
+        val isHistoryShortDrama = entry is DetailEntry.History &&
+            (entry.source == "hongguo" || entry.source == "shortdrama" || entry.source == "__shortdrama__")
         val isShortDrama = isHistoryShortDrama || dramaSourceFromSearch != null
 
         if (isShortDrama) {
@@ -237,7 +247,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
         when (entry) {
             is DetailEntry.SearchAggregate -> {
-                rawResults = entry.agg.originalResults.filter { !ContentFilterService.shouldFilter(it.typeName) }
+                rawResults = entry.agg.originalResults.filter {
+                    !it.isShortDrama && !ContentFilterService.shouldFilter(it.typeName)
+                }
                 state = state.copy(sourcesComplete = true)
             }
             else -> {

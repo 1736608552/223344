@@ -66,9 +66,13 @@ class SSESearchService {
           ? await LocalModeStorageService.getSearchSources()
           : await ApiService.getSearchResources();
 
-      // 过滤掉被禁用的资源
-      final resources =
-          allResources.where((resource) => !resource.disabled).toList();
+      // 过滤掉被禁用的资源，并排除独立短剧源，避免混入常规电视剧/电影/动漫/综艺搜索
+      final resources = allResources
+          .where((resource) =>
+              !resource.disabled &&
+              !SearchResult.isShortDramaEntry(
+                  source: resource.key, sourceName: resource.name))
+          .toList();
 
       if (resources.isEmpty) {
         _errorController?.add('没有可用的搜索资源');
@@ -114,9 +118,11 @@ class SSESearchService {
   Future<void> _searchSingleResource(
       SearchResource resource, String query) async {
     try {
-      // 调用 searchFromApi 并设置 20 秒超时
-      final results = await DownstreamService.searchFromApi(resource, query)
+      // 调用 searchFromApi 并设置 20 秒超时，同时过滤掉任何短剧分类条目
+      final rawResults = await DownstreamService.searchFromApi(resource, query)
           .timeout(const Duration(seconds: 20));
+      final results =
+          rawResults.where((r) => !r.isShortDramaResult).toList();
 
       // 增加完成计数
       _completedSources++;
@@ -404,12 +410,16 @@ class SSESearchService {
   void _handleSourceResultEvent(SearchSourceResultEvent event) {
     _completedSources++;
 
+    // 剔除服务端可能混入的短剧源或短剧分类条目
+    final nonShortResults =
+        event.results.where((r) => !r.isShortDramaResult).toList();
+
     // v2.6.16: 记录该源的结果数 (后端 SSE 路径)
-    _sourceResultCounts[event.source] = event.results.length;
+    _sourceResultCounts[event.source] = nonShortResults.length;
 
     // 只发送增量结果更新，避免全量重渲染
-    if (event.results.isNotEmpty) {
-      _incrementalResultsController?.add(List.from(event.results));
+    if (nonShortResults.isNotEmpty) {
+      _incrementalResultsController?.add(nonShortResults);
     }
 
     // 更新进度（无论是否有结果都要更新）

@@ -315,21 +315,6 @@ object TmdbService {
     }
 
     private fun httpGet(url: String): Pair<Int, String> {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        return try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = TIMEOUT_MS
-            connection.readTimeout = TIMEOUT_MS
-            connection.setRequestProperty("Accept", "application/json")
-            val code = connection.responseCode
-            val bodyText = if (code == HttpURLConnection.HTTP_OK) {
-                connection.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            }
-            code to bodyText
-        } finally {
-            connection.disconnect()
-        }
+        return MediaHttp.httpGetText(url, mapOf("Accept" to "application/json"), TIMEOUT_MS)
     }
 }

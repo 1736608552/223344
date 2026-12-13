@@ -1,5 +1,6 @@
 package org.moontechlab.lunatv
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -12,9 +13,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONObject
 import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -43,13 +46,106 @@ import java.util.concurrent.TimeUnit
  *   / 视频 m3u8 探测 / video_proxy_server 都不走这里. 视频 m3u8 播放
  *   走原生 libmpv (C 库), 完全独立.
  */
-class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
+class ImageHttpChannel(
+    messenger: BinaryMessenger,
+    context: Context,
+) : MethodChannel.MethodCallHandler {
 
     companion object {
         const val CHANNEL = "org.moontechlab.lunatv/image_http"
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private val SHORT_DRAMA_BYPASS_SUFFIXES = listOf(
+            "hongguoduanju.com",
+            "fanqienovel.com",
+            "fanqieapi.com",
+            "zjcdn.com",
+            "douyinvod.com",
+            "bytecdntp.com",
+            "bytetos.com",
+            "ibytedtos.com",
+            "pstatp.com",
+            "snssdk.com",
+            "byteimg.com",
+            "douyinpic.com",
+            "douyinstatic.com",
+        )
     }
 
+    private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val dohCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+
+    private val bootstrapClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .writeTimeout(2500, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    private val mobileDohDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val prefs = appContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("flutter.doh_enabled", true)) {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+            val lower = hostname.lowercase()
+            if (hostname == "localhost" ||
+                hostname == "127.0.0.1" ||
+                hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) ||
+                hostname.contains(":") ||
+                SHORT_DRAMA_BYPASS_SUFFIXES.any { lower == it || lower.endsWith(".$it") }
+            ) {
+                return Dns.SYSTEM.lookup(hostname)
+            }
+
+            val providerId = prefs.getString("flutter.doh_provider", "ali") ?: "ali"
+            val endpoint = when (providerId) {
+                "dnspod" -> "https://doh.pub/resolve"
+                "360" -> "https://doh.360.cn/resolve"
+                "cloudflare" -> "https://cloudflare-dns.com/dns-query"
+                "google" -> "https://dns.google/resolve"
+                else -> "https://dns.alidns.com/resolve"
+            }
+
+            val cacheKey = "$providerId:$lower"
+            val now = System.currentTimeMillis()
+            dohCache[cacheKey]?.let { (addrs, exp) ->
+                if (now < exp && addrs.isNotEmpty()) return addrs
+            }
+
+            val resolved = runCatching {
+                val req = Request.Builder()
+                    .url("$endpoint?name=$hostname&type=A")
+                    .header("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                bootstrapClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) return@use emptyList()
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: return@use emptyList()
+                    buildList {
+                        for (i in 0 until answers.length()) {
+                            val item = answers.optJSONObject(i) ?: continue
+                            if (item.optInt("type") == 1) {
+                                val ip = item.optString("data").trim()
+                                if (ip.isNotEmpty()) {
+                                    runCatching { InetAddress.getByName(ip) }.getOrNull()?.let { add(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }.getOrNull()
+
+            if (!resolved.isNullOrEmpty()) {
+                dohCache[cacheKey] = resolved to (now + CACHE_TTL_MS)
+                return resolved
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
 
     // OkHttp client:
     //   - maxRequestsPerHost = 24: 避免大量同源海报 (如 image.jinyingimage.com) 排队拥塞 (默认只有 5)
@@ -58,6 +154,7 @@ class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHan
     //   - followRedirects(true): TMDB image URL 经常有 redirect (image.tmdb.org/t/p/...)
     //   - 重试: 不在 OkHttp 层做, 让 Dart [LunaImageHttp] 决定是否 fallback
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(mobileDohDns)
         .dispatcher(Dispatcher().apply {
             maxRequests = 64
             maxRequestsPerHost = 24
@@ -127,10 +224,10 @@ class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHan
                         return try {
                             listOf(InetAddress.getByName(overrideIp))
                         } catch (e: UnknownHostException) {
-                            Dns.SYSTEM.lookup(hostname)
+                            mobileDohDns.lookup(hostname)
                         }
                     }
-                    return Dns.SYSTEM.lookup(hostname)
+                    return mobileDohDns.lookup(hostname)
                 }
             }
         } else null

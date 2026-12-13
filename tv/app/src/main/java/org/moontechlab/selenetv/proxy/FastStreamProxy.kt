@@ -3,12 +3,14 @@ package org.moontechlab.selenetv.proxy
 
 import android.net.Uri
 import android.util.Log
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.moontechlab.selenetv.service.MediaHttp
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
-import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -23,6 +25,7 @@ import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 import javax.net.ssl.HttpsURLConnection
@@ -43,6 +46,14 @@ import javax.net.ssl.X509TrustManager
  * 7. 全局忽略不规范 SSL 证书与防盗链 Origin Referer 自动伪装，通行全网主流影视采集源。
  */
 object FastStreamProxy {
+    private val segmentClient: OkHttpClient by lazy {
+        MediaHttp.httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(8000, TimeUnit.MILLISECONDS)
+            .build()
+    }
     private const val TAG = "FastStreamProxy"
     const val PROXY_PORT = 28258
 
@@ -485,118 +496,92 @@ object FastStreamProxy {
         var curUrl = segmentUrl
 
         while (redirects < 5) {
-            var conn: HttpURLConnection? = null
             try {
                 val url = URL(curUrl)
-                conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "GET"
-                conn.connectTimeout = 3500
-                conn.readTimeout = 8000
-                conn.instanceFollowRedirects = false
+                val req = Request.Builder()
+                    .url(curUrl)
+                    .get()
+                    .header("User-Agent", getRandomWhitelistUa())
+                    .header("Referer", "${url.protocol}://${url.host}/")
+                    .header("Accept", "*/*")
+                    .build()
 
-                // 注入解密自咕噜咕噜官方库的白名单 UA 伪装，突破防盗链与 QoS 恶意限速
-                conn.setRequestProperty("User-Agent", getRandomWhitelistUa())
-                conn.setRequestProperty("Referer", "${url.protocol}://${url.host}/")
-                conn.setRequestProperty("Accept", "*/*")
-                conn.setRequestProperty("Connection", "keep-alive")
-
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP ||
-                    code == 307 || code == 308) {
-                    val loc = conn.getHeaderField("Location")
-                    if (!loc.isNullOrEmpty()) {
-                        curUrl = resolveUrl(curUrl, loc)
-                        redirects++
-                        conn.disconnect()
-                        continue
-                    }
-                }
-
-                if (code in 200..399) {
-                    // ★ v2.9.22 闪退根因修复：URLConnection#getContentLengthLong() 是 API 24 才加入的方法。
-                    //   本包 minSdk=23，小米电视 4（MiTV4-ANSM0 / xmen，32 位 / SDK 23）、海信 VIDAA 老机型
-                    //   都落在 23 上。ART 解析 `invokevirtual java/net/URLConnection.getContentLengthLong()J`
-                    //   时解析类里查不到该方法，直接抛 NoSuchMethodError。
-                    //   NoSuchMethodError 的继承链是 LinkageError -> Error，不是 Exception，
-                    //   本文件里十几处 catch(Exception) 全部抓不住，异常会一路冒到线程顶层，
-                    //   CrashRecorder 记一笔后进程被打死 —— 表现就是「播三方源、代理刚开始拉切片时闪退」。
-                    //   v2.8.26 引入，v2.8.26 ~ v2.9.21 的 TV 包在 API 23 设备上都会中。
-                    //   改用 API 1 的 getHeaderField 手工解析，与 getContentLengthLong 语义一致（未知返回 -1）。
-                    val contentLength = conn.getHeaderField("Content-Length")
-                        ?.trim()?.toLongOrNull() ?: -1L
-                    val remoteContentType = conn.contentType
-                    val contentType = if (!remoteContentType.isNullOrEmpty() && !remoteContentType.contains("text/html")) {
-                        remoteContentType
-                    } else if (curUrl.lowercase().contains(".mp4") || curUrl.lowercase().contains(".m4s")) {
-                        "video/mp4"
-                    } else {
-                        "video/MP2T"
-                    }
-
-                    // 1. 立即向客户端写入 HTTP 200 响应头并 flush，ExoPlayer 管道立即激活！
-                    val headerBuilder = StringBuilder()
-                    headerBuilder.append("HTTP/1.1 200 OK\r\n")
-                    headerBuilder.append("Content-Type: ").append(contentType).append("\r\n")
-                    if (contentLength > 0) {
-                        headerBuilder.append("Content-Length: ").append(contentLength).append("\r\n")
-                    }
-                    headerBuilder.append("Access-Control-Allow-Origin: *\r\n")
-                    headerBuilder.append("Connection: close\r\n\r\n")
-
-                    os.write(headerBuilder.toString().toByteArray(StandardCharsets.UTF_8))
-                    os.flush()
-
-                    // 2. 边下边推：32KB 管道缓冲区，首包到达即出画面，同时收集进缓存池
-                    val inStream = conn.inputStream
-                    val bos = ByteArrayOutputStream(if (contentLength in 1..8_000_000) contentLength.toInt() else 65536)
-                    val buffer = ByteArray(32768) // 32KB 极速吞吐缓冲区
-                    var bytesRead: Int
-                    var totalRead = 0L
-                    // ★ v2.9.13: 超过单片入池上限时 bos 里只剩前半段 —— 绝不能入池。
-                    //   原来只判断「下载是否完成」(totalRead >= contentLength)，于是一个
-                    //   7MB 的切片会以 6MB 的截断体进池（受限机型），之后任何一次命中
-                    //   （回拖重看 / 播放器重试 / 预取去重）都会拿到短一截的片段，
-                    //   且 Content-Length 跟着变小，demuxer 在半帧处 EOF → 解码错误 →
-                    //   重试 → 又命中同一份截断数据 → 永久卡在这一片，只能杀进程重来。
-                    var cacheTruncated = false
-
-                    inStream.use { input ->
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            os.write(buffer, 0, bytesRead)
-                            os.flush() // 立即推送给播放器内核
-                            if (totalRead + bytesRead <= mMaxSegmentBytes) { // 单片入池上限（受限机型 6MB）
-                                bos.write(buffer, 0, bytesRead)
-                            } else {
-                                cacheTruncated = true
-                                // 已经超限，攒着的这 6MB 也不会入池，尽早还给 GC
-                                if (bos.size() > 0) bos.reset()
-                            }
-                            totalRead += bytesRead
+                segmentClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    if (code == 301 || code == 302 || code == 307 || code == 308) {
+                        val loc = resp.header("Location")
+                        if (!loc.isNullOrEmpty()) {
+                            curUrl = resolveUrl(curUrl, loc)
+                            redirects++
+                            return@use
                         }
                     }
 
-                    // 3. 完整下载后推入内存切片池（截断的一律不入池，宁可走源站）
-                    val fullBytes = if (cacheTruncated) null else bos.toByteArray()
-                    if (fullBytes != null && fullBytes.isNotEmpty() &&
-                        (contentLength <= 0 || totalRead >= contentLength)
-                    ) {
-                        mCachePool.put(segmentUrl, fullBytes)
+                    if (code in 200..399) {
+                        val body = resp.body ?: return false
+                        val contentLength = body.contentLength()
+                        val remoteContentType = resp.header("Content-Type")
+                        val contentType = if (!remoteContentType.isNullOrEmpty() && !remoteContentType.contains("text/html")) {
+                            remoteContentType
+                        } else if (curUrl.lowercase().contains(".mp4") || curUrl.lowercase().contains(".m4s")) {
+                            "video/mp4"
+                        } else {
+                            "video/MP2T"
+                        }
+
+                        // 1. 立即向客户端写入 HTTP 200 响应头并 flush，ExoPlayer 管道立即激活！
+                        val headerBuilder = StringBuilder()
+                        headerBuilder.append("HTTP/1.1 200 OK\r\n")
+                        headerBuilder.append("Content-Type: ").append(contentType).append("\r\n")
+                        if (contentLength > 0) {
+                            headerBuilder.append("Content-Length: ").append(contentLength).append("\r\n")
+                        }
+                        headerBuilder.append("Access-Control-Allow-Origin: *\r\n")
+                        headerBuilder.append("Connection: close\r\n\r\n")
+
+                        os.write(headerBuilder.toString().toByteArray(StandardCharsets.UTF_8))
+                        os.flush()
+
+                        // 2. 边下边推：32KB 管道缓冲区，首包到达即出画面，同时收集进缓存池
+                        val inStream = body.byteStream()
+                        val bos = ByteArrayOutputStream(if (contentLength in 1..8_000_000) contentLength.toInt() else 65536)
+                        val buffer = ByteArray(32768)
+                        var bytesRead: Int
+                        var totalRead = 0L
+                        var cacheTruncated = false
+
+                        inStream.use { input ->
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                os.write(buffer, 0, bytesRead)
+                                os.flush()
+                                if (totalRead + bytesRead <= mMaxSegmentBytes) {
+                                    bos.write(buffer, 0, bytesRead)
+                                } else {
+                                    cacheTruncated = true
+                                    if (bos.size() > 0) bos.reset()
+                                }
+                                totalRead += bytesRead
+                            }
+                        }
+
+                        // 3. 完整下载后推入内存切片池
+                        val fullBytes = if (cacheTruncated) null else bos.toByteArray()
+                        if (fullBytes != null && fullBytes.isNotEmpty() &&
+                            (contentLength <= 0 || totalRead >= contentLength)
+                        ) {
+                            mCachePool.put(segmentUrl, fullBytes)
+                        }
+                        return true
                     }
-                    return true
+                    if (code !in listOf(301, 302, 307, 308)) {
+                        return false
+                    }
                 }
-                return false
             } catch (t: Throwable) {
-                // ★ v2.9.22: 这里必须抓 Throwable。代理是「永不黑屏」的兜底层，
-                //   任何 LinkageError（NoSuchMethodError / NoClassDefFoundError）、
-                //   OOM 都不该把播放进程带走 —— 抓不住就 return false，由上层降级 302 直连。
                 if (t !is Exception) {
                     Log.w(TAG, "segment 非异常级错误，降级 302 直连: ${t.javaClass.simpleName} ${t.message}")
                 }
                 return false
-            } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Throwable) {}
             }
         }
         return false
@@ -671,46 +656,39 @@ object FastStreamProxy {
     private fun fetchBytes(urlString: String, timeout: Int): ByteArray? {
         var redirects = 0
         var curUrl = urlString
+        val client = segmentClient.newBuilder()
+            .connectTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout((timeout * 2).toLong(), TimeUnit.MILLISECONDS)
+            .build()
 
         while (redirects < 5) {
             try {
                 val url = URL(curUrl)
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "GET"
-                conn.connectTimeout = timeout
-                conn.readTimeout = timeout * 2
-                conn.instanceFollowRedirects = false
+                val req = Request.Builder()
+                    .url(curUrl)
+                    .get()
+                    .header("User-Agent", getRandomWhitelistUa())
+                    .header("Referer", "${url.protocol}://${url.host}/")
+                    .build()
 
-                // 统一注入白名单 UA 伪装库
-                conn.setRequestProperty("User-Agent", getRandomWhitelistUa())
-                conn.setRequestProperty("Referer", "${url.protocol}://${url.host}/")
-                conn.setRequestProperty("Connection", "keep-alive")
-
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP ||
-                    code == 307 || code == 308) {
-                    val loc = conn.getHeaderField("Location")
-                    if (!loc.isNullOrEmpty()) {
-                        curUrl = resolveUrl(curUrl, loc)
-                        redirects++
-                        conn.disconnect()
-                        continue
-                    }
-                }
-
-                if (code in 200..399) {
-                    conn.inputStream.use { inStream ->
-                        ByteArrayOutputStream().use { bos ->
-                            val buf = ByteArray(16384)
-                            var r: Int
-                            while (inStream.read(buf).also { r = it } != -1) {
-                                bos.write(buf, 0, r)
-                            }
-                            return bos.toByteArray()
+                client.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    if (code == 301 || code == 302 || code == 307 || code == 308) {
+                        val loc = resp.header("Location")
+                        if (!loc.isNullOrEmpty()) {
+                            curUrl = resolveUrl(curUrl, loc)
+                            redirects++
+                            return@use
                         }
                     }
+
+                    if (code in 200..399) {
+                        return resp.body?.bytes()
+                    }
+                    if (code !in listOf(301, 302, 307, 308)) {
+                        return null
+                    }
                 }
-                return null
             } catch (_: Throwable) {
                 return null
             }

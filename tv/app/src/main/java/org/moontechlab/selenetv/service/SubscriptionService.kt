@@ -124,55 +124,16 @@ object SubscriptionService {
         if (scheme != "http" && scheme != "https") {
             throw SubscriptionException("订阅链接协议不支持（仅 http/https）")
         }
-        val conn = u.openConnection() as java.net.HttpURLConnection
-        // 自签证书：沿用项目约定，HTTPS 时信任所有 + 跳过 hostname 校验
-        if (conn is javax.net.ssl.HttpsURLConnection) {
-            conn.sslSocketFactory = trustAllSslSocketFactory()
-            conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
-        }
-        conn.requestMethod = "GET"
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        try {
-            val code = conn.responseCode
-            if (code != 200) throw SubscriptionException("获取订阅内容失败 ($code)")
-            return conn.inputStream.use { input ->
-                val capped = readBytesCapped(input, MAX_SUBSCRIPTION_BYTES)
-                String(capped, Charsets.UTF_8).trim()
-            }
-        } finally {
-            try { conn.disconnect() } catch (_: Exception) {}
-        }
+        val (code, capped) = MediaHttp.httpGetBytesCapped(
+            url = u.toString(),
+            timeoutMs = 10000,
+            maxBytes = MAX_SUBSCRIPTION_BYTES,
+            followRedirects = false,
+            onExceedLimit = { cap -> SubscriptionException("订阅内容超过 ${cap / 1024} KB 上限") }
+        )
+        if (code != 200) throw SubscriptionException("获取订阅内容失败 ($code)")
+        return String(capped, Charsets.UTF_8).trim()
     }
 
     private const val MAX_SUBSCRIPTION_BYTES = 1 * 1024 * 1024  // 1 MB 上限：防止恶意订阅 OOM
-
-    /**
-     * 读取流并限制最大字节数。超出 cap 抛 SubscriptionException。
-     */
-    private fun readBytesCapped(input: java.io.InputStream, cap: Int): ByteArray {
-        val buf = java.io.ByteArrayOutputStream()
-        val tmp = ByteArray(8192)
-        var total = 0
-        while (true) {
-            val n = input.read(tmp)
-            if (n < 0) break
-            total += n
-            if (total > cap) throw SubscriptionException("订阅内容超过 ${cap / 1024} KB 上限")
-            buf.write(tmp, 0, n)
-        }
-        return buf.toByteArray()
-    }
-
-    private fun trustAllSslSocketFactory(): javax.net.ssl.SSLSocketFactory {
-        val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-        })
-        val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
-        ctx.init(null, tm, java.security.SecureRandom())
-        return ctx.socketFactory
-    }
 }

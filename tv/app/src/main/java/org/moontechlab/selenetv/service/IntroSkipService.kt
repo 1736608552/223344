@@ -129,17 +129,7 @@ object IntroSkipService {
     }
 
     private fun httpGet(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        return try {
-            conn.requestMethod = "GET"
-            conn.connectTimeout = TIMEOUT_MS
-            conn.readTimeout = TIMEOUT_MS
-            conn.setRequestProperty("Accept", "application/json")
-            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else ""
-        } finally {
-            conn.disconnect()
-        }
+        val (code, body) = MediaHttp.httpGetText(url, mapOf("Accept" to "application/json"), TIMEOUT_MS)
+        return if (code == 200) body else ""
     }
 }

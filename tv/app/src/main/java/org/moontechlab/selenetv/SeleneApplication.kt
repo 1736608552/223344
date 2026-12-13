@@ -141,6 +141,7 @@ class SeleneApplication : Application(), ImageLoaderFactory {
             sslContext.init(null, trustAllCerts, java.security.SecureRandom())
             
             return OkHttpClient.Builder()
+                .dns(org.moontechlab.selenetv.service.DohDns)
                 .sslSocketFactory(sslContext.socketFactory, trustAllCerts[0] as X509TrustManager)
                 .hostnameVerifier { _, _ -> true }
                 .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS) // 图片整体加载上限,超时即落「暂无封面」
@@ -150,6 +151,7 @@ class SeleneApplication : Application(), ImageLoaderFactory {
         } catch (e: Exception) {
             Log.e("SeleneApplication", "Failed to create unsafe OkHttpClient", e)
             return OkHttpClient.Builder()
+                .dns(org.moontechlab.selenetv.service.DohDns)
                 .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
                 .addInterceptor(ImageHeaderInterceptor())
                 .addInterceptor(ImageLoggingInterceptor())

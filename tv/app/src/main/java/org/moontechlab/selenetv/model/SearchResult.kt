@@ -28,7 +28,24 @@ data class SearchResult(
 )
 
 val SearchResult.isShortDrama: Boolean
-    get() = source == "hongguo" || source == "shortdrama" || typeName == "短剧" || sourceName.contains("精品短剧")
+    get() {
+        val s = source.trim().lowercase()
+        if (s == "hongguo" ||
+            s == "shortdrama" ||
+            s == "__shortdrama__" ||
+            s.contains("hongguo") ||
+            s.contains("shortdrama")
+        ) {
+            return true
+        }
+        val sn = sourceName.trim().lowercase()
+        if (sn.contains("精品短剧") || sn.contains("红果") || sn.contains("短剧")) {
+            return true
+        }
+        val tn = (typeName ?: "").trim().lowercase()
+        val cn = (classType ?: "").trim().lowercase()
+        return tn.contains("短剧") || cn.contains("短剧")
+    }
 
 /**
  * 聚合搜索结果
@@ -68,7 +85,7 @@ data class AggregatedSearchResult(
      * 转换为 VideoInfo 用于显示
      */
     fun toVideoInfo(): VideoInfo {
-        val isShortDrama = originalResults.any { it.source == "hongguo" || it.source == "shortdrama" || it.sourceName.contains("精品短剧") }
+        val isShortDrama = originalResults.any { it.isShortDrama }
         return VideoInfo(
             id = key,
             source = if (isShortDrama) "hongguo" else (originalResults.firstOrNull()?.source ?: ""),
@@ -122,7 +139,6 @@ fun titlesMatch(a: String, b: String): Boolean =
  * 生成聚合键
  */
 fun SearchResult.generateAggregateKey(): String {
-    val isShortDrama = source == "hongguo" || source == "shortdrama" || typeName == "短剧" || sourceName.contains("精品短剧")
     if (isShortDrama) {
         return "${normalizeTitleForMatch(title)}_shortdrama"
     }

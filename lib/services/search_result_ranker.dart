@@ -395,8 +395,9 @@ class SearchResultRanker {
     String? doubanId,
     void Function(String message)? log,
   }) {
-    final playable =
-        raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
+    final playable = raw
+        .where((r) => r.episodes.isNotEmpty && !r.isShortDramaResult)
+        .toList(growable: false);
     if (playable.isEmpty) return const [];
 
     // ① 豆瓣 ID 强匹配（对齐 TV matchesContent 的三路判断）

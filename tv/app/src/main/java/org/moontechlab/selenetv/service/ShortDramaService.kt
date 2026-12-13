@@ -240,7 +240,7 @@ object ShortDramaService {
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
                 .build()
 
-            val response = MediaHttp.httpClient.newCall(request).execute()
+            val response = MediaHttp.httpClientNoDoh.newCall(request).execute()
             response.use { resp ->
                 if (!resp.isSuccessful) return@use emptyList<ShortDrama>()
                 val html = resp.body?.string().orEmpty()
@@ -311,7 +311,7 @@ object ShortDramaService {
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
                 .build()
 
-            val response = MediaHttp.httpClient.newCall(request).execute()
+            val response = MediaHttp.httpClientNoDoh.newCall(request).execute()
             response.use { resp ->
                 if (!resp.isSuccessful) return@use emptyList<ShortDrama>()
                 val html = resp.body?.string().orEmpty()

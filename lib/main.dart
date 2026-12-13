@@ -310,7 +310,8 @@ class _AllowBadCertsOverrides extends HttpOverrides {
 
           if (proxyHost == null &&
               UserDataService.getDohEnabledSync() &&
-              !DohService.isDohEndpointHost(uri.host)) {
+              !DohService.isDohEndpointHost(uri.host) &&
+              !DohService.isShortDramaBypassUri(uri)) {
             final ip = await DohService.resolveHost(uri.host);
             if (ip != null && ip.isNotEmpty) {
               if (isHttps) {

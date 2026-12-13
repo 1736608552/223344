@@ -60,6 +60,29 @@ object DohDns : Dns {
         cache.clear()
     }
 
+    private val SHORT_DRAMA_BYPASS_SUFFIXES = listOf(
+        "hongguoduanju.com",
+        "fanqienovel.com",
+        "fanqieapi.com",
+        "zjcdn.com",
+        "douyinvod.com",
+        "bytecdntp.com",
+        "bytetos.com",
+        "ibytedtos.com",
+        "pstatp.com",
+        "snssdk.com",
+        "byteimg.com",
+        "douyinpic.com",
+        "douyinstatic.com"
+    )
+
+    private fun isShortDramaBypassHost(hostname: String): Boolean {
+        val h = hostname.lowercase()
+        return SHORT_DRAMA_BYPASS_SUFFIXES.any { suffix ->
+            h == suffix || h.endsWith(".$suffix")
+        }
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         if (!AppDataService.isDohEnabled()) {
             return Dns.SYSTEM.lookup(hostname)
@@ -70,6 +93,10 @@ object DohDns : Dns {
             hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) ||
             hostname.contains(":")
         ) {
+            return Dns.SYSTEM.lookup(hostname)
+        }
+        // 短剧相关域名直接走系统默认 DNS，不经过 DoH
+        if (isShortDramaBypassHost(hostname)) {
             return Dns.SYSTEM.lookup(hostname)
         }
 

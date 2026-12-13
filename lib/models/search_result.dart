@@ -99,6 +99,43 @@ class SearchResult {
     return typeName ?? class_ ?? '未知';
   }
 
+  /// 统一识别短剧源/短剧条目（含红果官方及短剧专网/短剧分类），用于与电视剧/电影/动漫/综艺彻底隔离
+  static bool isShortDramaEntry({
+    required String source,
+    String sourceName = '',
+    String? typeName,
+    String? className,
+  }) {
+    final s = source.trim().toLowerCase();
+    if (s == 'hongguo' ||
+        s == 'shortdrama' ||
+        s == '__shortdrama__' ||
+        s.contains('hongguo') ||
+        s.contains('shortdrama')) {
+      return true;
+    }
+    final sn = sourceName.trim().toLowerCase();
+    if (sn.contains('精品短剧') ||
+        sn.contains('红果') ||
+        sn.contains('短剧')) {
+      return true;
+    }
+    final tn = (typeName ?? '').trim().toLowerCase();
+    final cn = (className ?? '').trim().toLowerCase();
+    if (tn.contains('短剧') || cn.contains('短剧')) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 当前结果是否为短剧源
+  bool get isShortDramaResult => isShortDramaEntry(
+        source: source,
+        sourceName: sourceName,
+        typeName: typeName,
+        className: class_,
+      );
+
   /// 获取集数信息
   String get episodeInfo {
     if (episodes.isEmpty) return '';

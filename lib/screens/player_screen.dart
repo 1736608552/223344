@@ -3154,7 +3154,10 @@ class _PlayerScreenState extends State<PlayerScreen>
 
       void applyBatch(List<SearchResult> incoming) {
         if (!mounted || incoming.isEmpty) return;
-        allRaw.addAll(incoming);
+        final nonShortIncoming =
+            incoming.where((r) => !r.isShortDramaResult).toList();
+        if (nonShortIncoming.isEmpty) return;
+        allRaw.addAll(nonShortIncoming);
 
         // 钉死的入口条与其余条分开处理：前者原样保留，后者照旧走标题/年份过滤。
         final pinned = <SearchResult>[];

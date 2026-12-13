@@ -59,8 +59,40 @@ class DohService {
     'dns.google',
   };
 
+  /// 短剧相关域名（字节系 CDN / 红果 / 番茄短剧）：直接走系统 DNS，不绕 DoH
+  static const List<String> _shortDramaBypassSuffixes = [
+    'hongguoduanju.com',
+    'fanqienovel.com',
+    'fanqieapi.com',
+    'zjcdn.com',
+    'douyinvod.com',
+    'bytecdntp.com',
+    'bytetos.com',
+    'ibytedtos.com',
+    'pstatp.com',
+    'snssdk.com',
+    'byteimg.com',
+    'douyinpic.com',
+    'douyinstatic.com',
+  ];
+
   static bool isDohEndpointHost(String host) {
     return _endpointHosts.contains(host.toLowerCase());
+  }
+
+  /// 判断请求 URI 是否属于短剧链路（短剧直连域名或后端 /api/shortdrama 接口）
+  static bool isShortDramaBypassUri(Uri uri) {
+    final h = uri.host.toLowerCase();
+    for (final suffix in _shortDramaBypassSuffixes) {
+      if (h == suffix || h.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    final path = uri.path.toLowerCase();
+    if (path.contains('/api/shortdrama')) {
+      return true;
+    }
+    return false;
   }
 
   static final Map<String, _CacheEntry> _cache = {};
@@ -72,6 +104,10 @@ class DohService {
 
   static Future<String?> resolveHost(String host) async {
     if (!UserDataService.getDohEnabledSync()) return null;
+    final h = host.toLowerCase();
+    for (final suffix in _shortDramaBypassSuffixes) {
+      if (h == suffix || h.endsWith('.$suffix')) return null;
+    }
     if (host == 'localhost' ||
         host == '127.0.0.1' ||
         RegExp(r'^\d+\.\d+\.\d+\.\d+$').hasMatch(host) ||

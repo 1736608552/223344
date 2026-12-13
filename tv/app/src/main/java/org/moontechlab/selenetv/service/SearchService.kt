@@ -11,11 +11,13 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.moontechlab.selenetv.model.SearchResource
 import org.moontechlab.selenetv.model.SearchResult
+import org.moontechlab.selenetv.model.isShortDrama
+import okhttp3.Call
+import okhttp3.Request
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -55,18 +57,12 @@ object SearchService {
     private const val SINGLE_SOURCE_TIMEOUT_MS = 6000L
     private const val SSE_CONNECT_TIMEOUT_MS = 15000
 
-    // ★ v2.9.17：短剧单独计时，不再和采集源共用同一个 8s 总预算。
-    //
-    //   红果是**直连官方接口**（hongguoduanju.com），慢的时候一个请求就能吃掉
-    //   整轮预算；旧实现里 `withTimeout(8s) { tasks.awaitAll() }` 一旦超时就走
-    //   handleTimeout() → 只发 Error，把已经搜到的采集源结果也一起判死。
-    //   用户的体感就是「搜短剧名什么都没有」。
-    private const val SHORT_DRAMA_WAIT_MS = 4500L      // TV 直连：采集源结束后最多再等 4.5s
-    // ★ v2.9.17：服务端聚合收尾等待必须 >= 短剧自身的 readTimeout（ShortDramaService
-    //   搜索接口 4000/4500），否则会出现「短剧还在跑、等待窗口先到点、finally 把它 cancel 掉」
-    //   —— 短剧接口慢 1~2s 就必然丢结果，表现为「聚合搜不到短剧」而直连能搜到。
-    //   注意 join() 是「完成即返回」，提高上限不会让正常情况多等，只在短剧真的慢时才多等。
-    private const val SHORT_DRAMA_TAIL_WAIT_MS = 4500L // 服务端聚合：SSE 收尾前最多再等 4.5s
+    private val sseClient by lazy {
+        MediaHttp.httpClient.newBuilder()
+            .connectTimeout(SSE_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     // 搜索运行在服务自有的 scope 上，stopSearch 才能真正持有并取消 Job
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -82,8 +78,8 @@ object SearchService {
     @Volatile private var _totalSources = 0
     private val _sourceErrors = ConcurrentHashMap<String, String>()
     @Volatile private var _searchJob: Job? = null
-    // 服务端聚合搜索的 SSE 连接，stopSearch 时需主动 disconnect 才能让阻塞的 readLine 抛出
-    @Volatile private var _serverConnection: HttpURLConnection? = null
+    // 服务端聚合搜索的 SSE 调用，stopSearch 时需主动 cancel 才能让阻塞的 readLine 退出
+    @Volatile private var _serverCall: Call? = null
 
     // 事件流
     private val _eventFlow = MutableSharedFlow<SearchEvent>(extraBufferCapacity = 64)
@@ -149,14 +145,27 @@ object SearchService {
         }
     }
 
+    private fun isShortDramaResource(resource: SearchResource): Boolean {
+        val k = resource.key.trim().lowercase()
+        val n = resource.name.trim().lowercase()
+        return k == "hongguo" ||
+            k == "shortdrama" ||
+            k == "__shortdrama__" ||
+            k.contains("hongguo") ||
+            k.contains("shortdrama") ||
+            n.contains("精品短剧") ||
+            n.contains("红果") ||
+            n.contains("短剧")
+    }
+
     /**
-     * 本地搜索（并发搜索所有资源）
+     * 本地搜索（仅搜常规影视源，短剧源完全独立于短剧专区）
      */
     private suspend fun localSearch(query: String) = coroutineScope {
         try {
-            // 获取搜索资源列表
+            // 获取搜索资源列表并排除短剧专站
             val allResources = org.moontechlab.selenetv.data.Repositories.sources().getSearchResources()
-            val resources = allResources.filter { !it.disabled }
+            val resources = allResources.filter { !it.disabled && !isShortDramaResource(it) }
 
             if (resources.isEmpty()) {
                 _eventFlow.emit(SearchEvent.Error("没有可用的搜索资源"))
@@ -164,7 +173,7 @@ object SearchService {
                 return@coroutineScope
             }
 
-            _totalSources = resources.size + 1
+            _totalSources = resources.size
             _completedSources.set(0)
 
             // 发送初始进度
@@ -179,14 +188,7 @@ object SearchService {
                 )
             )
 
-            // ★ v2.9.17：短剧独立起一路，不再塞进采集源的 8s 预算里。
-            //
-            //   旧写法：tasks.add(async { searchShortDramaResource(query) }) 然后
-            //   一起 awaitAll() 在同一个 withTimeout(8s) 内 —— 红果接口慢 1s 就
-            //   挤掉整个预算，超时后 handleTimeout() 直接发 Error，采集源结果也废了。
-            val shortDramaJob = launch { searchShortDramaResource(query) }
-
-            // 设置超时（只约束采集源）
+            // 设置超时
             val searchWithTimeout = async {
                 withTimeout(SEARCH_TIMEOUT_MS) {
                     // 并发搜索所有常规采集源
@@ -200,14 +202,8 @@ object SearchService {
                 searchWithTimeout.await()
             } catch (e: TimeoutCancellationException) {
                 handleTimeout()
-                shortDramaJob.cancel()
                 return@coroutineScope
             }
-
-            // 采集源已定格：短剧最多再等 4.5s（它自带 connect/read 超时，这里只是
-            // 不让它把「搜索结果已出齐」这件事拖住）。超时就放弃，不报错。
-            withTimeoutOrNull(SHORT_DRAMA_WAIT_MS) { shortDramaJob.join() }
-            shortDramaJob.cancel()
 
             // 发送完成事件
             _eventFlow.emit(
@@ -236,10 +232,11 @@ object SearchService {
      */
     private suspend fun searchSingleResource(resource: SearchResource, query: String) {
         try {
-            // 单个资源 13 秒超时
-            val results = withTimeout(SINGLE_SOURCE_TIMEOUT_MS) {
+            // 单个资源 6 秒超时，并过滤剔除混入的短剧条目
+            val rawResults = withTimeout(SINGLE_SOURCE_TIMEOUT_MS) {
                 DownstreamService.searchFromApi(resource, query)
             }
+            val results = rawResults.filter { !it.isShortDrama }
 
             val completed = _completedSources.incrementAndGet()
 
@@ -289,52 +286,12 @@ object SearchService {
     }
 
     /**
-     * 搜索独立红果精品短剧专网源
+     * 独立精品短剧搜索（专供短剧专区调用，绝不混入常规影视搜索）
      */
-    private suspend fun searchShortDramaResource(
-        query: String,
-        reportProgress: Boolean = true,
-    ) {
-        try {
-            val dramaResults = ShortDramaService.searchDramas(query)
-            val completed =
-                if (reportProgress) _completedSources.incrementAndGet() else _completedSources.get()
-
-            if (dramaResults.isNotEmpty()) {
-                _eventFlow.emit(SearchEvent.Results(dramaResults))
-            }
-
-            if (reportProgress) {
-                _eventFlow.emit(
-                    SearchEvent.Progress(
-                        SearchProgress(
-                            totalSources = _totalSources,
-                            completedSources = completed,
-                            currentSource = "精品短剧",
-                            isComplete = false
-                        )
-                    )
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "精品短剧搜索失败: ${e.message}")
-            if (reportProgress) {
-                val completed = _completedSources.incrementAndGet()
-                _eventFlow.emit(
-                    SearchEvent.Progress(
-                        SearchProgress(
-                            totalSources = _totalSources,
-                            completedSources = completed,
-                            currentSource = "精品短剧",
-                            isComplete = false,
-                            error = "精品短剧搜索失败"
-                        )
-                    )
-                )
-            }
-        }
+    suspend fun searchShortDramaOnly(query: String): List<SearchResult> = withContext(Dispatchers.IO) {
+        val q = query.trim()
+        if (q.isEmpty()) return@withContext emptyList()
+        ShortDramaService.searchDramas(q)
     }
 
     /**
@@ -361,21 +318,10 @@ object SearchService {
     }
 
     /**
-     * 服务端聚合搜索（SSE 流式）
-     * 命中条件由调用方在 startSearch 中读 SearchOrigin 决定
+     * 服务端聚合搜索（SSE 流式，经 MediaHttp 走 DohDns 解析，且剔除短剧源保持独立）
      */
     private suspend fun serverAggregatedSearch(query: String) = withContext(Dispatchers.IO) {
-        // ★ v2.9.17：服务端聚合搜索（SSE）过去**完全没有短剧这一路** ——
-        //   而 `defaultSearchOrigin()` 的逻辑是「配了服务器地址就默认走服务端聚合」，
-        //   于是绝大多数联网 TV 用户的搜索结果里永远没有「精品短剧」。
-        //
-        //   红果短剧本来就是直连官方接口、不经过服务端聚合，所以这里单独并发补一路。
-        //   进度由服务端 SSE 报（totalSources 也只算采集源），短剧只补结果，
-        //   reportProgress=false 避免把进度条写成 1/0。
-        val shortDramaJob = launch {
-            searchShortDramaResource(query, reportProgress = false)
-        }
-        var connection: HttpURLConnection? = null
+        var call: Call? = null
         try {
             val baseUrl = AppDataService.getServerUrlSync()
                 ?: throw IllegalStateException("未配置服务器地址")
@@ -384,156 +330,140 @@ object SearchService {
             val cleanBase = if (baseUrl.endsWith("/")) baseUrl.dropLast(1) else baseUrl
             val url = "$cleanBase/api/search/ws?q=${URLEncoder.encode(query, "UTF-8")}"
 
-            connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = SSE_CONNECT_TIMEOUT_MS
-                // SSE 长连接：读超时设为 0（无限），靠 stopSearch.disconnect() 终止
-                readTimeout = 0
-                setRequestProperty("Accept", "text/event-stream")
-                setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("Cookie", cookies)
-            }
-            _serverConnection = connection
+            val request = Request.Builder()
+                .url(url)
+                .get()
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache")
+                .header("Cookie", cookies)
+                .build()
+            call = sseClient.newCall(request)
+            _serverCall = call
 
-            val code = connection.responseCode
-            if (code == 401) {
-                // ★ v2.9.17：短剧是直连红果官方接口的，不依赖服务端登录态。
-                //   服务端鉴权失败不该连带把短剧结果一起丢掉 —— 先把短剧那一路
-                //   等回来（它自己的 Results 事件已经 emit 给 UI 了），再报服务端错误。
-                withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-                _eventFlow.emit(SearchEvent.Error("登录状态失效，请重新登录"))
-                _eventFlow.emit(SearchEvent.Complete)
-                _isSearching = false
-                return@withContext
-            }
-            if (code < 200 || code >= 300) {
-                // 同上：服务端挂了 / 版本不支持 SSE，短剧仍然可用，先把它等回来
-                withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-                val msg = if (code == 404)
-                    "服务端不支持流式聚合搜索，请检查后端版本"
-                else
-                    "服务端搜索失败 ($code)"
-                _eventFlow.emit(SearchEvent.Error(msg))
-                _eventFlow.emit(SearchEvent.Complete)
-                _isSearching = false
-                return@withContext
-            }
-
-            Log.d(TAG, "服务端 SSE 已连接 code=$code url=$url")
-            connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                var completedNormally = false
-                while (isActive) {
-                    val line = try {
-                        reader.readLine()
-                    } catch (_: IOException) {
-                        null
-                    } ?: break
-
-                    if (!line.startsWith("data:")) continue
-                    val payload = line.removePrefix("data:").trim()
-                    if (payload.isEmpty()) continue
-
-                    val obj = try {
-                        json.parseToJsonElement(payload).jsonObject
-                    } catch (_: Exception) {
-                        continue
-                    }
-
-                    when (obj["type"]?.jsonPrimitive?.contentOrNull) {
-                        "start" -> {
-                            _totalSources = obj["totalSources"]?.jsonPrimitive?.intOrNull ?: 0
-                            _completedSources.set(0)
-                            _eventFlow.emit(SearchEvent.Progress(SearchProgress(
-                                totalSources = _totalSources,
-                                completedSources = 0,
-                                currentSource = null,
-                                isComplete = false
-                            )))
-                        }
-                        "source_result" -> {
-                            val sourceName = obj["sourceName"]?.jsonPrimitive?.contentOrNull
-                            val arr = obj["results"]?.jsonArray
-                            if (arr != null && arr.isNotEmpty()) {
-                                val parsed = arr.mapNotNull { el ->
-                                    try {
-                                        json.decodeFromJsonElement(SearchResult.serializer(), el)
-                                    } catch (e: Exception) {
-                                        Log.w(TAG, "服务端搜索条目解析失败: ${e.message} payload=$el")
-                                        null
-                                    }
-                                }
-                                if (parsed.isNotEmpty()) {
-                                    _eventFlow.emit(SearchEvent.Results(parsed))
-                                }
-                            }
-                            val completed = _completedSources.incrementAndGet()
-                            _eventFlow.emit(SearchEvent.Progress(SearchProgress(
-                                totalSources = _totalSources,
-                                completedSources = completed,
-                                currentSource = sourceName,
-                                isComplete = false
-                            )))
-                        }
-                        "source_error" -> {
-                            val sourceKey = obj["source"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val sourceName = obj["sourceName"]?.jsonPrimitive?.contentOrNull ?: sourceKey
-                            val errMsg = obj["error"]?.jsonPrimitive?.contentOrNull ?: "未知错误"
-                            if (sourceKey.isNotEmpty()) _sourceErrors[sourceKey] = errMsg
-                            val completed = _completedSources.incrementAndGet()
-                            _eventFlow.emit(SearchEvent.Progress(SearchProgress(
-                                totalSources = _totalSources,
-                                completedSources = completed,
-                                currentSource = sourceName,
-                                isComplete = false,
-                                error = errMsg
-                            )))
-                        }
-                        "complete" -> {
-                            // ★ v2.9.17：短剧通常 1~2s 就回，但遇到慢网可能晚于 SSE。
-                            //   收尾前等它一小段，避免「短剧卡刚好和 Complete 擦肩而过」
-                            //   导致结果被 finally 里的 cancel 掐掉。
-                            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
-                            _eventFlow.emit(SearchEvent.Progress(SearchProgress(
-                                totalSources = _totalSources,
-                                completedSources = _totalSources,
-                                currentSource = null,
-                                isComplete = true
-                            )))
-                            _eventFlow.emit(SearchEvent.Complete)
-                            _isSearching = false
-                            completedNormally = true
-                            return@withContext
-                        }
-                    }
-                }
-                if (!completedNormally) {
-                    // 流被外部关闭或自然 EOF，未收到 complete：补一个收尾
-                    _eventFlow.emit(SearchEvent.Progress(SearchProgress(
-                        totalSources = _totalSources,
-                        completedSources = _completedSources.get(),
-                        currentSource = null,
-                        isComplete = true
-                    )))
+            call.execute().use { resp ->
+                val code = resp.code
+                if (code == 401) {
+                    _eventFlow.emit(SearchEvent.Error("登录状态失效，请重新登录"))
                     _eventFlow.emit(SearchEvent.Complete)
                     _isSearching = false
+                    return@withContext
+                }
+                if (code < 200 || code >= 300) {
+                    val msg = if (code == 404)
+                        "服务端不支持流式聚合搜索，请检查后端版本"
+                    else
+                        "服务端搜索失败 ($code)"
+                    _eventFlow.emit(SearchEvent.Error(msg))
+                    _eventFlow.emit(SearchEvent.Complete)
+                    _isSearching = false
+                    return@withContext
+                }
+
+                val body = resp.body ?: throw IOException("服务端返回空响应体")
+                Log.d(TAG, "服务端 SSE 已连接 code=$code url=$url")
+                body.charStream().buffered().use { reader ->
+                    var completedNormally = false
+                    while (isActive) {
+                        val line = try {
+                            reader.readLine()
+                        } catch (_: IOException) {
+                            null
+                        } ?: break
+
+                        if (!line.startsWith("data:")) continue
+                        val payload = line.removePrefix("data:").trim()
+                        if (payload.isEmpty()) continue
+
+                        val obj = try {
+                            json.parseToJsonElement(payload).jsonObject
+                        } catch (_: Exception) {
+                            continue
+                        }
+
+                        when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                            "start" -> {
+                                _totalSources = obj["totalSources"]?.jsonPrimitive?.intOrNull ?: 0
+                                _completedSources.set(0)
+                                _eventFlow.emit(SearchEvent.Progress(SearchProgress(
+                                    totalSources = _totalSources,
+                                    completedSources = 0,
+                                    currentSource = null,
+                                    isComplete = false
+                                )))
+                            }
+                            "source_result" -> {
+                                val sourceName = obj["sourceName"]?.jsonPrimitive?.contentOrNull
+                                val arr = obj["results"]?.jsonArray
+                                if (arr != null && arr.isNotEmpty()) {
+                                    val parsed = arr.mapNotNull { el ->
+                                        try {
+                                            json.decodeFromJsonElement(SearchResult.serializer(), el)
+                                        } catch (e: Exception) {
+                                            Log.w(TAG, "服务端搜索条目解析失败: ${e.message} payload=$el")
+                                            null
+                                        }
+                                    }.filter { !it.isShortDrama }
+                                    if (parsed.isNotEmpty()) {
+                                        _eventFlow.emit(SearchEvent.Results(parsed))
+                                    }
+                                }
+                                val completed = _completedSources.incrementAndGet()
+                                _eventFlow.emit(SearchEvent.Progress(SearchProgress(
+                                    totalSources = _totalSources,
+                                    completedSources = completed,
+                                    currentSource = sourceName,
+                                    isComplete = false
+                                )))
+                            }
+                            "source_error" -> {
+                                val sourceKey = obj["source"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                val sourceName = obj["sourceName"]?.jsonPrimitive?.contentOrNull ?: sourceKey
+                                val errMsg = obj["error"]?.jsonPrimitive?.contentOrNull ?: "未知错误"
+                                if (sourceKey.isNotEmpty()) _sourceErrors[sourceKey] = errMsg
+                                val completed = _completedSources.incrementAndGet()
+                                _eventFlow.emit(SearchEvent.Progress(SearchProgress(
+                                    totalSources = _totalSources,
+                                    completedSources = completed,
+                                    currentSource = sourceName,
+                                    isComplete = false,
+                                    error = errMsg
+                                )))
+                            }
+                            "complete" -> {
+                                _eventFlow.emit(SearchEvent.Progress(SearchProgress(
+                                    totalSources = _totalSources,
+                                    completedSources = _totalSources,
+                                    currentSource = null,
+                                    isComplete = true
+                                )))
+                                _eventFlow.emit(SearchEvent.Complete)
+                                _isSearching = false
+                                completedNormally = true
+                                return@withContext
+                            }
+                        }
+                    }
+                    if (!completedNormally) {
+                        _eventFlow.emit(SearchEvent.Progress(SearchProgress(
+                            totalSources = _totalSources,
+                            completedSources = _completedSources.get(),
+                            currentSource = null,
+                            isComplete = true
+                        )))
+                        _eventFlow.emit(SearchEvent.Complete)
+                        _isSearching = false
+                    }
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // ★ v2.9.17：服务端连不上 / 抛异常时，短剧那一路往往还在跑。
-            //   它直连红果、与这次失败无关 —— 先等它把结果 emit 出来，
-            //   否则「服务端一挂，连短剧都搜不到」。用户主动取消（Cancellation）
-            //   走上面那条分支，仍是立即 cancel。
-            withTimeoutOrNull(SHORT_DRAMA_TAIL_WAIT_MS) { shortDramaJob.join() }
             _eventFlow.emit(SearchEvent.Error("服务端搜索异常: ${e.message}"))
             _eventFlow.emit(SearchEvent.Complete)
             _isSearching = false
         } finally {
-            try { connection?.disconnect() } catch (_: Exception) {}
-            _serverConnection = null
-            // 搜索已结束：短剧那一路不再继续占用连接
-            shortDramaJob.cancel()
+            try { call?.cancel() } catch (_: Exception) {}
+            _serverCall = null
         }
     }
 
@@ -541,9 +471,8 @@ object SearchService {
      * 停止搜索
      */
     fun stopSearch() {
-        // 先关连接才能让阻塞中的 readLine 立即抛 IOException 返回
-        try { _serverConnection?.disconnect() } catch (_: Exception) {}
-        _serverConnection = null
+        try { _serverCall?.cancel() } catch (_: Exception) {}
+        _serverCall = null
         _searchJob?.cancel()
         _searchJob = null
         _isSearching = false
