@@ -17,6 +17,7 @@ import org.moontechlab.selenetv.model.FavoriteItem
 import org.moontechlab.selenetv.model.LiveSource
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResource
+import org.moontechlab.selenetv.model.SearchResult
 import java.io.BufferedReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
