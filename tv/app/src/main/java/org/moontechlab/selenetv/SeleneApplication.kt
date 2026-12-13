@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import coil.EventListener
 import org.moontechlab.selenetv.data.local.LocalStore
+import org.moontechlab.selenetv.service.ApiService
 import org.moontechlab.selenetv.service.AppDataService
 import org.moontechlab.selenetv.server.RemoteControlServer
 import coil.ImageLoader
@@ -73,6 +74,26 @@ class SeleneApplication : Application(), ImageLoaderFactory {
             applicationScope.launch {
                 val ok = SubscriptionService.refreshAndPersist()
                 if (!ok) withContext(Dispatchers.Main) { MoonToast.show("订阅刷新失败") }
+            }
+        }
+
+        // v2.9.41：连接保活（对齐网页端「页面一开就握着一条热连接」）。
+        //
+        //   实机实测（关软路由、国内直连 la.fn1.xx.kg）：新建连接的 TCP+TLS 要
+        //   0.24+0.49s，抖动到 1.2~1.5s，偶发 4.3s / 91s 直接黑洞；
+        //   复用同一条连接则是 time_appconnect=0.000s、TTFB 0.26s。
+        //   电视端每次进详情页都重新握手，这就是「很久才出源」的主要固定开销。
+        //
+        //   这里每 3 分钟对源表接口打一次轻量请求（4s 封顶、失败静默），
+        //   把 TCP+TLS 连接一直养在 OkHttp 共享连接池里（apiClient / sseClient
+        //   都从 MediaHttp.httpClient newBuilder 出来，共用同一个池）。
+        //   源表结果同时进缓存，详情页开搜时连源列表都不用等。
+        applicationScope.launch {
+            while (true) {
+                if (!AppDataService.isLocalModeSync() && !AppDataService.getServerUrlSync().isNullOrBlank()) {
+                    runCatching { ApiService.getSearchResourcesFast() }
+                }
+                kotlinx.coroutines.delay(3 * 60 * 1000L)
             }
         }
     }

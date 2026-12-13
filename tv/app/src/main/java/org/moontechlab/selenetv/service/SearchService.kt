@@ -13,6 +13,7 @@ import org.moontechlab.selenetv.model.SearchResource
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
 import okhttp3.Call
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.IOException
 import java.net.URLEncoder
@@ -53,8 +54,14 @@ object SearchService {
     // 因此单站上限收到 6s（对最慢正常站留 1.4 倍余量），整轮 8s 封顶：
     // 正常情况下 4~4.5s 全部到齐，最迟 8s 必定定格，不再被死站拖尾。
     // 整轮取 8s 而非 6s，是给「精品短剧」专网源留余量——它和常规源共享同一个总预算。
-    private const val SEARCH_TIMEOUT_MS = 8000L
-    private const val SINGLE_SOURCE_TIMEOUT_MS = 6000L
+    // v2.9.41：直连模式下把整轮预算从 8s 抬到 25s —— 对齐网页端「读到底」。
+    //   实测（软路由关闭、国内直连）21 个采集源的到达时序：
+    //     前 14 源 8s 内到齐；量子专线 19.2s（130 条）；暴风专线 33.0s（178 条）。
+    //   8s 硬砍等于把两个「大源」整批扔掉，这就是用户说的「网页端源比 TV 多」。
+    //   结果本来就是边到边 emit（SearchEvent.Results），预算加长不会让首屏变慢，
+    //   只让后到的源能追加进来。
+    private const val SEARCH_TIMEOUT_MS = 25_000L
+    private const val SINGLE_SOURCE_TIMEOUT_MS = 12_000L
     private const val SSE_CONNECT_TIMEOUT_MS = 6000
 
     // ★ v2.9.17：短剧单独计时，不再和采集源共用同一个 8s 总预算。
@@ -70,10 +77,19 @@ object SearchService {
     //   注意 join() 是「完成即返回」，提高上限不会让正常情况多等，只在短剧真的慢时才多等。
     private const val SHORT_DRAMA_TAIL_WAIT_MS = 4500L // 服务端聚合：SSE 收尾前最多再等 4.5s
 
+    // v2.9.41：与网页端一致的连接模型。
+    //   浏览器之所以「又快又准」，不是接口不同（都是这个 /api/search/ws），而是页面常驻
+    //   一条 HTTP/2 长连接，搜索时 TLS 复用（实测复用后 time_appconnect=0.000s、
+    //   TTFB 0.26s；新建连接 0.49s~91s 剧烈抖动，20 次采样还挂过 1 次）。
+    //   - newBuilder() 继承 MediaHttp.httpClient 的同一个 ConnectionPool，
+    //     所以预热的连接会被搜索直接复用；
+    //   - 显式声明 HTTP/2 优先 + pingInterval，避免 NAT 把空闲连接悄悄回收。
     private val sseClient by lazy {
         MediaHttp.httpClient.newBuilder()
             .connectTimeout(SSE_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .pingInterval(25, TimeUnit.SECONDS)
             .build()
     }
 
@@ -94,11 +110,17 @@ object SearchService {
     // 服务端聚合搜索的 SSE 调用，stopSearch 时需主动 cancel 才能让阻塞的 readLine 退出
     @Volatile private var _serverCall: Call? = null
 
-    // v2.9.40：服务端聚合首个结果超时兜底。
-    //   电视裸网到 Vercel 的链路差时，SSE 能建连但事件迟迟不来（实测服务端
-    //   本机首源 1.8s，电视上可能 10s+）。2.5s 内一个结果都没回就放弃 SSE
-    //   改走本地直连 —— 不让整页就这么干转。
-    private val FIRST_RESULT_FALLBACK_MS = 2500L
+    // v2.9.41：服务端聚合首个结果超时兜底（**只在真的没戏时才切**）。
+    //
+    //   v2.9.40 这条阈值定的是 2500ms，在关掉软路由的国内直连环境下是错的：
+    //   实测冷连接 TCP 0.24s + TLS 0.49s（抖动时 1.2~1.5s，偶发 4.3s / 91s），
+    //   `start` 事件 2.36~3.50s，首个有结果的源 4.19s —— 也就是说 2.5s 时
+    //   **正常路径还没出结果**，兜底就把它掐了，切到 TV 直连（21 个采集源里
+    //   国内只有 6 个能建连），于是「更慢 + 源更少」。
+    //
+    //   改成 12s：只有「连上了、12 秒一个结果都没有」才判定服务端这条路废了。
+    //   一旦有任一结果到达（_serverResultsCount > 0），兜底协程直接不再触发。
+    private val FIRST_RESULT_FALLBACK_MS = 12_000L
     @Volatile private var _serverResultsCount = 0
     @Volatile private var _fellBackToLocal = false
 
