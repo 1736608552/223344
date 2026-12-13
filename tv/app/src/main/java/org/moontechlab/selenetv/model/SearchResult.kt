@@ -27,25 +27,33 @@ data class SearchResult(
     val doubanId: Long? = null
 )
 
+/**
+ * 是否为「短剧」条目。
+ *
+ * v2.9.41：**收回 v2.9.37 的放宽判定**。
+ *
+ *   v2.9.37 为了「彻底隔离短剧」，把这里改成了四处 `contains` 匹配
+ *   （source 含 hongguo/shortdrama、sourceName 含「短剧」、typeName 含「短剧」、
+ *   classType 含「短剧」）。这不是等价收紧，而是**误杀面被放大**：
+ *
+ *   - 采集站的 `class` / `type_name` 取值实测是「古装仙侠」「剧情,古装,内地剧」
+ *     「反转爽剧」「国产剧」「大陆剧」这类**题材**串，跟「是不是短剧」无关；
+ *     只要某站把题材写成带「短剧」二字的写法（如「短剧」栏目下的正常剧、
+ *     「微短剧」分类），整批正常影视结果就被判成短剧。
+ *   - 判定被 4 处消费：`generateAggregateKey()` 一旦判短剧就把聚合键压成
+ *     `<标题>_shortdrama` —— **同一标题的所有源会塌缩成 1 个聚合条目**，
+ *     这正是 v2.9.39「只能搜到一个源」的直接原因；
+ *     `DetailScreen.accept()` 里 `if (result.isShortDrama) return false` 再补一刀。
+ *
+ *   现在回到 v2.9.36 的**精确口径**（只认短剧专源与精确类型名），
+ *   并保留 `__shortdrama__` 这个虚拟源 key。题材串不再参与判定。
+ */
 val SearchResult.isShortDrama: Boolean
-    get() {
-        val s = source.trim().lowercase()
-        if (s == "hongguo" ||
-            s == "shortdrama" ||
-            s == "__shortdrama__" ||
-            s.contains("hongguo") ||
-            s.contains("shortdrama")
-        ) {
-            return true
-        }
-        val sn = sourceName.trim().lowercase()
-        if (sn.contains("精品短剧") || sn.contains("红果") || sn.contains("短剧")) {
-            return true
-        }
-        val tn = (typeName ?: "").trim().lowercase()
-        val cn = (classType ?: "").trim().lowercase()
-        return tn.contains("短剧") || cn.contains("短剧")
-    }
+    get() = source == "hongguo" ||
+        source == "shortdrama" ||
+        source == "__shortdrama__" ||
+        typeName == "短剧" ||
+        sourceName.contains("精品短剧")
 
 /**
  * 聚合搜索结果

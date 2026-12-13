@@ -88,8 +88,10 @@ object SearchService {
     //   浏览器之所以「又快又准」，不是接口不同（都是这个 /api/search/ws），而是页面常驻
     //   一条 HTTP/2 长连接，搜索时 TLS 复用（实测复用后 time_appconnect=0.000s、
     //   TTFB 0.26s；新建连接 0.49s~91s 剧烈抖动，20 次采样还挂过 1 次）。
-    //   - newBuilder() 继承 MediaHttp.httpClient 的同一个 ConnectionPool，
-    //     所以预热的连接会被搜索直接复用；
+    //   - 从 MediaHttp.httpClient newBuilder 派生：继承**同一个 ConnectionPool**，
+    //     所以预热的连接会被搜索直接复用（改用 httpClientNoDoh 会另起一个池，预热就失效）。
+    //   - DoH 风险已由 DohDns 的 60s 失败熔断兜住：一次解析失败后全部走系统 DNS，
+    //     不会让每个域名各白等一次超时。
     //   - 显式声明 HTTP/2 优先 + pingInterval，避免 NAT 把空闲连接悄悄回收。
     private val sseClient by lazy {
         MediaHttp.httpClient.newBuilder()
@@ -200,14 +202,15 @@ object SearchService {
     private fun isShortDramaResource(resource: SearchResource): Boolean {
         val k = resource.key.trim().lowercase()
         val n = resource.name.trim().lowercase()
+        // v2.9.41：只认短剧**专源**（虚拟短剧源 key、或名称明确是「精品短剧 / 红果短剧」）。
+        //   删掉 v2.9.37 加的宽匹配 `k.contains("hongguo")` / `n.contains("短剧")` ——
+        //   `n.contains("短剧")` 会把名称里带「短剧」二字的**正常综合站整站摘掉**，
+        //   等于凭空少一个源；直连模式下源本来就只有 6 个可用，经不起这么删。
         return k == "hongguo" ||
             k == "shortdrama" ||
             k == "__shortdrama__" ||
-            k.contains("hongguo") ||
-            k.contains("shortdrama") ||
             n.contains("精品短剧") ||
-            n.contains("红果") ||
-            n.contains("短剧")
+            n.contains("红果短剧")
     }
 
     /**

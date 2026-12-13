@@ -143,19 +143,28 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     BackHandler { onBack() }
 
-    // 入口接受规则（常规影视入口严格隔离短剧源）
-    fun accept(result: SearchResult): Boolean {
-        if (result.isShortDrama) return false
-        return when (entry) {
-            is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
-            is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
-            // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
-            //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
-            //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
-            is DetailEntry.History ->
-                SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
-            is DetailEntry.SearchAggregate -> false
-        }
+    // 入口接受规则
+    //
+    // v2.9.41：删掉 v2.9.37 加的 `if (result.isShortDrama) return false`。
+    //
+    //   39 版想「短剧源不混进常规影视」，但这一刀切在了**详情页的源列表**上，
+    //   配合当时被放宽成 contains 匹配的 isShortDrama，效果是「题材里带短剧二字的
+    //   正常结果全部消失」—— 实测搜「闪婚」759 条里有 99 条会被这条规则判死，
+    //   配上聚合键塌缩，用户看到的就是「39 版只剩一个源」。
+    //
+    //   短剧隔离的职责已经在**正确的位置**承担了，不需要在详情页再砍一次：
+    //     - 源级：SearchService.isShortDramaResource 把短剧专源从搜索资源里摘掉；
+    //     - 结果级：generateAggregateKey 用窄判定把短剧结果单独聚合到 `_shortdrama` 键；
+    //     - 入口级：下方 isShortDrama 分支单独走短剧详情页。
+    fun accept(result: SearchResult): Boolean = when (entry) {
+        is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
+        is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
+        // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
+        //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
+        //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
+        is DetailEntry.History ->
+            SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
+        is DetailEntry.SearchAggregate -> false
     }
 
     // 锚点自证统一走 SourceFilter.titlesLookSame（见 effect 0 的直取闸门与 5B 的末端自证）。
