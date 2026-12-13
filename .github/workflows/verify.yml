@@ -50,6 +50,15 @@ jobs:
             lib/services/exo_player_backend.dart \
             lib/main.dart
 
+      # v2.9.27：红果 V5 签名的 Dart 移植（lib/hongguo/）。
+      #   这套算法的失败模式是「静默空包」——analyze 全绿、能编译、能出包，
+      #   但服务端因为 f21 / 字段序 / 32 位掩码差一位就回 HTTP 200 + len=0，
+      #   表现成「PC 端点开一集都放不出来」。只能靠黄金向量拦。
+      #   期望值来自独立转写的 Node 实现（OpenSSL SM3/MD5/AES 作底座），
+      #   不是从本实现反推的。
+      - name: hongguo V5 golden vectors
+        run: dart run test/hongguo_v5_verify.dart
+
       # v2.9.1 回归门禁：代理层的行为测试（TTFF / 缓存一致性 / Range / 并发争用）。
       #   v2.9.0 的「播放没速度」静态分析完全看不出来 —— analyze 全绿、能编译、
       #   能出包，但首字节要等整片下完。这类缺陷只能靠行为断言拦。
