@@ -50,7 +50,7 @@ jobs:
             lib/services/exo_player_backend.dart \
             lib/main.dart
 
-      # v2.9.27：红果 V5 签名的 Dart 移植（lib/hongguo/）。
+      # v2.9.46：红果 V5 签名的 Dart 移植（lib/hongguo/）。
       #   这套算法的失败模式是「静默空包」——analyze 全绿、能编译、能出包，
       #   但服务端因为 f21 / 字段序 / 32 位掩码差一位就回 HTTP 200 + len=0，
       #   表现成「PC 端点开一集都放不出来」。只能靠黄金向量拦。
