@@ -853,7 +853,12 @@ object AppDataService {
     private const val KEY_DOH_PROVIDER = "doh_provider"
 
     fun isDohEnabled(): Boolean {
-        return prefs.getBoolean(KEY_DOH_ENABLED, true)
+        // v2.9.42：默认值改回 false。DoH 是「防污染」可选项，不该默认接管全部请求 ——
+        //   电视裸网下首搜时所有采集站域名缓存全 miss，每个域名都要先付一次 DoH 建连
+        //   （bootstrap 超时），失败才回退系统 DNS，整轮出源被拖长；
+        //   实测用户「关掉 DoH 还是慢」说明它不是主因，但默认开着只会白添开销。
+        //   需要防污染的域名用户可在设置里手动开启（设置 → 网络 → DoH 防污染解析）。
+        return prefs.getBoolean(KEY_DOH_ENABLED, false)
     }
 
     fun setDohEnabled(enabled: Boolean) {

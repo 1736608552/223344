@@ -339,8 +339,10 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                 //   超时/详情失败时 anchorYearSettled 也会置位（见豆瓣详情 effect），
                 //   anchorYear 保持 entry.year，行为退回 v2.9.33。
                 if (entry is DetailEntry.Douban) {
-                    withTimeoutOrNull(3_000) { snapshotFlow { anchorYearSettled }.first { it } }
-                        ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（3s），降级用列表年份 ${entry.year} 开搜")
+                    // v2.9.42：3s → 1.5s。锚年份只用来卡年份闸门，晚 1.5s 结算还有
+                    //   Complete 之后的二次过滤兜底，不值得让首源晚出 1.5s。
+                    withTimeoutOrNull(1_500) { snapshotFlow { anchorYearSettled }.first { it } }
+                        ?: Log.w("DetailAnchor", "豆瓣详情锚年份结算超时（1.5s），降级用列表年份 ${entry.year} 开搜")
                 }
                 SearchService.eventFlow
                     .onSubscription {

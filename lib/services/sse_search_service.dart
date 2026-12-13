@@ -203,8 +203,12 @@ class SSESearchService {
 
     _isConnected = true;
 
-    // v2.6.32: 20s 超时保留作为兜底, 但正常情况下后端 1-3s 就推回结果.
-    _timeoutTimer = Timer(const Duration(seconds: 20), () {
+    // v2.9.42: 20s → 45s，对齐网页端「读到 complete 为止」。
+    //   实测（关软路由、国内直连）服务端 21 个源的到达时序：
+    //     前 14 源 8s 内到齐；量子专线 19.2s（130 条）；暴风专线 33.0s（178 条）。
+    //   20s 会把暴风专线整批丢掉 —— 这正是「网页端源比我们多」的原因。
+    //   结果本来就是边到边推（source_result 逐条 append），拉长总预算不会让首屏变慢。
+    _timeoutTimer = Timer(const Duration(seconds: 45), () {
       if (_isConnected) {
         _handleTimeout();
       }

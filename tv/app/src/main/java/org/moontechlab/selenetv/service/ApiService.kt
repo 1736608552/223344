@@ -22,6 +22,8 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import okhttp3.Request
 
 /**
  * API 异常类
@@ -506,6 +508,42 @@ object ApiService {
             throw ApiException("响应数据解析失败: ${e.message}", statusCode)
         } finally {
             connection.disconnect()
+        }
+    }
+
+    /**
+     * v2.9.42：源表「短超时 + 走共享连接池」拉取。
+     *
+     * [getSearchResources] 走的是 30s 超时的 HttpURLConnection —— 服务端慢 / 不通时，
+     * 任何在搜索首帧同步调它的地方都会被卡住最多 30 秒，一个源都不出，
+     * 现场表现就是「一直转圈、很久才出源」，且切换 DoH 开关毫无改善（这是 HTTP 超时，不是 DNS）。
+     *
+     * 这里改成走 [MediaHttp.httpClient]（与 SSE 搜索共用同一个 OkHttp ConnectionPool）：
+     *   · 4s 封顶，失败就抛，调用方回退本地备份；
+     *   · 顺带把 TCP/TLS 连接养在池子里，下一次搜索直接复用（实测复用后 time_appconnect=0.000s）。
+     */
+    fun getSearchResourcesFast(timeoutMs: Long = 4_000L): List<SearchResource> {
+        val url = buildUrl("/api/search/resources")
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("Cookie", getCookies())
+            .build()
+        val call = MediaHttp.httpClient.newCall(request)
+        call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            val code = resp.code
+            if (code == 401) throw ApiException("登录状态失效，请重新登录", code)
+            if (code < 200 || code >= 300) throw ApiException("网络请求失败 ($code)", code)
+            val text = resp.body?.string().orEmpty()
+            if (text.isBlank()) throw ApiException("响应为空", code)
+            val list = json.decodeFromString<List<SearchResource>>(text)
+            if (list.isNotEmpty()) {
+                org.moontechlab.selenetv.data.local.LocalStore.saveServerSourcesBackup(list)
+            }
+            return list
         }
     }
 }
