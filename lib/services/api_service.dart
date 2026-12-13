@@ -947,11 +947,31 @@ class ApiService {
     return false;
   }
 
+  /// 搜索源列表的内存缓存
+  ///
+  /// v2.9.40：源列表在搜索路径上被**同步等待**（SseSearchService.localSearch 第一件事
+  /// 就是拉它）。旧实现每次都发一次 15s 超时的网络请求，服务端慢/不通时整轮搜索卡在
+  /// 这一步，一个源都不出 —— 用户看到的就是「很久才出源」。源表是带备份性质的静态
+  /// 数据，搜索首帧绝不该等它：缓存 3 分钟 + 4s 短超时 + 失败回退上次成功结果。
+  static List<SearchResource>? _cachedSearchResources;
+  static DateTime? _cachedSearchResourcesAt;
+  static const Duration _searchResourcesTtl = Duration(minutes: 3);
+
   /// 获取搜索资源列表
   static Future<List<SearchResource>> getSearchResources() async {
+    final now = DateTime.now();
+    final cached = _cachedSearchResources;
+    final cachedAt = _cachedSearchResourcesAt;
+    if (cached != null &&
+        cached.isNotEmpty &&
+        cachedAt != null &&
+        now.difference(cachedAt) < _searchResourcesTtl) {
+      return cached;
+    }
     try {
       final response = await get<List<SearchResource>>(
         '/api/search/resources',
+        timeout: const Duration(seconds: 4),
         fromJson: (data) {
           final list = data as List<dynamic>;
           return list
@@ -962,14 +982,19 @@ class ApiService {
       );
 
       if (response.success && response.data != null) {
-        return response.data!;
+        final list = response.data!;
+        if (list.isNotEmpty) {
+          _cachedSearchResources = list;
+          _cachedSearchResourcesAt = DateTime.now();
+        }
+        return list;
       } else {
         print('获取搜索源失败: ${response.message}');
-        return [];
+        return cached ?? <SearchResource>[];
       }
     } catch (e) {
-      print('获取搜索源失败: $e');
-      return [];
+      print('获取搜索源失败（回退上次缓存）: $e');
+      return cached ?? <SearchResource>[];
     }
   }
 

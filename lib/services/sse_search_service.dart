@@ -27,6 +27,10 @@ class SSESearchService {
   int _completedSources = 0; // 跟踪完成的源数量
   int _totalSources = 0; // 总源数量
   Timer? _timeoutTimer; // 超时定时器
+
+  /// v2.9.40：服务端聚合不可用时是否已降级为本地直连搜索。
+  ///   防止「超时 → 回退 → 又超时 → 又回退」的循环。
+  bool _fellBackToLocal = false;
   // v2.6.16: 每个源的结果数 — 用户反馈「奈飞工厂源app搜不到内容」, 但
   //   实际是源 API 本身就没数据. 加这个 map 在搜索完成后显示每个源搜出
   //   多少条, 用户能区分「源没数据 (0 条)」vs 「app 没搜这个源 (缺失)」.
@@ -197,6 +201,7 @@ class SSESearchService {
     _progressController = null;
 
     _currentQuery = query.trim();
+    _fellBackToLocal = false;
     _sourceErrors.clear();
     _sourceResultCounts.clear();
     _completedSources = 0;
@@ -308,6 +313,14 @@ class SSESearchService {
         return;
       }
 
+      // v2.9.40：连接失败 / 未登录 / 未配置服务器 —— 一律降级本地直连搜索。
+      //   旧行为是只弹「连接失败」然后结束，用户看到整页空着。
+      if (!_fellBackToLocal && (_currentQuery?.isNotEmpty ?? false)) {
+        _fellBackToLocal = true;
+        unawaited(localSearch(_currentQuery!));
+        return;
+      }
+
       _errorController?.add('连接失败: ${e.toString()}');
       rethrow;
     }
@@ -316,6 +329,13 @@ class SSESearchService {
   /// 处理 SSE 响应
   void _handleSSEResponse(http.StreamedResponse response) async {
     if (response.statusCode != 200) {
+      // v2.9.40：服务端不可用（404/500/502…）→ 降级本地直连，而不是只报错关页。
+      if (!_fellBackToLocal && (_currentQuery?.isNotEmpty ?? false)) {
+        _fellBackToLocal = true;
+        _isConnected = false;
+        unawaited(localSearch(_currentQuery!));
+        return;
+      }
       // v2.6.31: 非 200 时不仅报错, 还要发 complete 事件关掉 loading.
       //   之前只加 error 不发 complete, search_screen 的 _isLoading
       //   虽然 errorStream 会关, 但如果 errorStream 监听有 race condition
@@ -470,6 +490,14 @@ class SSESearchService {
 
   /// 处理超时
   void _handleTimeout() {
+    // v2.9.40：服务端 20s 内一个源都没回 → 降级本地直连，先把能放的源给用户。
+    //   旧行为只报「搜索超时」然后关流，等于整页空着。
+    if (!_fellBackToLocal && _completedSources == 0 && (_currentQuery?.isNotEmpty ?? false)) {
+      _fellBackToLocal = true;
+      _closeConnection();
+      unawaited(localSearch(_currentQuery!));
+      return;
+    }
     // 如果完成源数小于总源数，说明有些源没有发送结果事件
     // 将完成源数设置为总源数
     if (_completedSources < _totalSources) {
@@ -500,6 +528,13 @@ class SSESearchService {
   /// 处理 SSE 错误
   void _handleError(error) {
     _isConnected = false;
+
+    // v2.9.40：SSE 真错误且一个结果都没出 → 降级本地直连搜索，而不是只报错关页。
+    if (!_fellBackToLocal && _completedSources == 0 && (_currentQuery?.isNotEmpty ?? false)) {
+      _fellBackToLocal = true;
+      unawaited(localSearch(_currentQuery!));
+      return;
+    }
 
     // v2.6.31: 不再静默吞 connection closed — 如果走到这里说明是真错误
     //   (onError 里已经过滤了正常关流的情况). 报给用户 + 发 complete 事件
