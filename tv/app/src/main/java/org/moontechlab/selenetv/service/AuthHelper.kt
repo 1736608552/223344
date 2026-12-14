@@ -1,15 +1,10 @@
 package org.moontechlab.selenetv.service
 
 import android.util.Log
-import java.net.HttpURLConnection
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URL
-import java.security.SecureRandom
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocketFactory
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * 登录 HTTP 请求辅助：手动处理 POST 的 3xx 重定向。
@@ -46,44 +41,43 @@ internal object AuthHelper {
             .put("password", password)
             .toString()
         val accumulatedCookies = LinkedHashMap<String, String>()
+        val reqClient = MediaHttp.newClient(
+            connectTimeoutMs = 10_000L,
+            readTimeoutMs = 10_000L,
+            followRedirects = false,
+        )
+        val mediaType = "application/json; charset=utf-8".toMediaType()
         var lastCode = 0
         var hops = 0
         while (hops <= MAX_REDIRECTS) {
-            val u = try {
+            try {
                 URL(loginUrl)
             } catch (e: Exception) {
                 Log.w(TAG, "Bad login URL: $loginUrl (${e.message})")
                 return LoginResult(lastCode, "", baseUrl)
             }
-            val conn = u.openConnection() as HttpURLConnection
-            if (conn is HttpsURLConnection) {
-                conn.sslSocketFactory = trustAllSslSocketFactory()
-                conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
-            }
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json")
+            val reqBuilder = Request.Builder()
+                .url(loginUrl)
+                .post(jsonBody.toRequestBody(mediaType))
+                .header("Content-Type", "application/json")
             if (accumulatedCookies.isNotEmpty()) {
-                conn.setRequestProperty("Cookie", accumulatedCookies.values.joinToString("; "))
+                reqBuilder.header("Cookie", accumulatedCookies.values.joinToString("; "))
             }
-            conn.doOutput = true
-            conn.connectTimeout = 10000
-            conn.readTimeout = 10000
-            // 关闭自动跟随：自动跟随只覆盖 GET 同协议，POST/跨协议都不跟。统一手动处理才不漏。
-            conn.instanceFollowRedirects = false
-            try {
-                conn.outputStream.use { it.write(jsonBody.toByteArray()) }
-                val code = conn.responseCode
+            var nextLoginUrl: String? = null
+            var nextBaseUrl: String? = null
+            reqClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val code = resp.code
                 lastCode = code
 
                 // 累积当前响应的 Set-Cookie：3xx 跳转上设置的 CSRF/session cookie 也需要带到下一跳。
-                conn.headerFields["Set-Cookie"]?.forEach { raw ->
+                resp.headers("Set-Cookie").forEach { raw ->
                     val pair = raw.split(";").firstOrNull() ?: return@forEach
                     val eq = pair.indexOf('=')
                     if (eq > 0) accumulatedCookies[pair.substring(0, eq)] = pair
                 }
 
                 if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")
+                    val location = resp.header("Location")
                     val target = resolveLoginRedirect(loginUrl, location)
                     if (target == null) {
                         Log.w(TAG, "Unfollowable redirect from $loginUrl (Location=$location)")
@@ -94,19 +88,21 @@ internal object AuthHelper {
                         return LoginResult(code, "", baseUrl)
                     }
                     Log.d(TAG, "Following login redirect: $baseUrl -> ${target.baseUrl}")
-                    loginUrl = target.loginUrl
-                    baseUrl = target.baseUrl
-                    hops++
-                    continue
+                    nextLoginUrl = target.loginUrl
+                    nextBaseUrl = target.baseUrl
+                } else {
+                    return LoginResult(
+                        responseCode = code,
+                        cookies = accumulatedCookies.values.joinToString("; "),
+                        baseUrl = baseUrl,
+                    )
                 }
-
-                return LoginResult(
-                    responseCode = code,
-                    cookies = accumulatedCookies.values.joinToString("; "),
-                    baseUrl = baseUrl,
-                )
-            } finally {
-                try { conn.disconnect() } catch (_: Exception) {}
+            }
+            if (nextLoginUrl != null && nextBaseUrl != null) {
+                loginUrl = nextLoginUrl!!
+                baseUrl = nextBaseUrl!!
+                hops++
+                continue
             }
         }
         Log.w(TAG, "Exceeded $MAX_REDIRECTS redirects starting from $initialBaseUrl")
@@ -152,16 +148,5 @@ internal object AuthHelper {
             // location 指向其他路径（少见，例如 /auth/login 或 /dashboard 的鉴权重定向）：信任 location 全 URL。
             RedirectTarget(resolved.toString(), auth)
         }
-    }
-
-    private fun trustAllSslSocketFactory(): SSLSocketFactory {
-        val tm = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-        })
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, tm, SecureRandom())
-        return ctx.socketFactory
     }
 }

@@ -15,6 +15,8 @@ import okhttp3.Protocol
 import okhttp3.Request
 import org.moontechlab.selenetv.model.SearchResource
 import org.moontechlab.selenetv.model.SearchResult
+import org.moontechlab.selenetv.model.isShortDramaResource
+import org.moontechlab.selenetv.model.isStrictShortDramaSource
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
@@ -156,7 +158,7 @@ object SearchService {
     /**
      * 开始搜索
      */
-    suspend fun startSearch(query: String) {
+    suspend fun startSearch(query: String, includeShortDrama: Boolean = true) {
         val trimmedQuery = resolveSearchAlias(query.trim())
         if (trimmedQuery.isEmpty()) {
             throw IllegalArgumentException("搜索查询不能为空")
@@ -172,12 +174,18 @@ object SearchService {
         _sourceErrors.clear()
 
         val origin = AppDataService.getSearchOriginSync()
-        Log.d(TAG, "startSearch query=\"$trimmedQuery\" origin=${origin.key}")
+        Log.d(TAG, "startSearch query=\"$trimmedQuery\" origin=${origin.key} includeShortDrama=$includeShortDrama")
         _searchJob = serviceScope.launch {
             try {
                 when (origin) {
-                    AppDataService.SearchOrigin.TV_DIRECT -> localSearch(trimmedQuery)
-                    AppDataService.SearchOrigin.SERVER_AGGREGATED -> serverAggregatedSearch(trimmedQuery)
+                    AppDataService.SearchOrigin.TV_DIRECT ->
+                        localSearch(trimmedQuery, includeShortDrama = includeShortDrama)
+                    AppDataService.SearchOrigin.SERVER_AGGREGATED ->
+                        serverAggregatedSearch(
+                            trimmedQuery,
+                            skipShortDrama = !includeShortDrama,
+                            excludeShortDramaResults = !includeShortDrama,
+                        )
                 }
             } catch (e: CancellationException) {
                 Log.d(TAG, "搜索被取消")
@@ -191,11 +199,13 @@ object SearchService {
     /**
      * 本地搜索（并发搜索所有资源）
      */
-    private suspend fun localSearch(query: String) = coroutineScope {
+    private suspend fun localSearch(query: String, includeShortDrama: Boolean = true) = coroutineScope {
         try {
             // 获取搜索资源列表
             val allResources = org.moontechlab.selenetv.data.Repositories.sources().getSearchResources()
-            val resources = allResources.filter { !it.disabled }
+            val resources = allResources.filter {
+                !it.disabled && (includeShortDrama || !isShortDramaResource(it))
+            }
 
             if (resources.isEmpty()) {
                 _eventFlow.emit(SearchEvent.Error("没有可用的搜索资源"))
@@ -203,7 +213,7 @@ object SearchService {
                 return@coroutineScope
             }
 
-            _totalSources = resources.size + 1
+            _totalSources = if (includeShortDrama) resources.size + 1 else resources.size
             _completedSources.set(0)
 
             // 发送初始进度
@@ -219,18 +229,19 @@ object SearchService {
             )
 
             // ★ v2.9.17：短剧独立起一路，不再塞进采集源的 8s 预算里。
-            //
-            //   旧写法：tasks.add(async { searchShortDramaResource(query) }) 然后
-            //   一起 awaitAll() 在同一个 withTimeout(8s) 内 —— 红果接口慢 1s 就
-            //   挤掉整个预算，超时后 handleTimeout() 直接发 Error，采集源结果也废了。
-            val shortDramaJob = launch { searchShortDramaResource(query) }
+            // 仅在全部搜索（includeShortDrama = true）时并行搜索短剧源；常规影视详情页搜源直接跳过。
+            val shortDramaJob: Job = if (includeShortDrama) {
+                launch { searchShortDramaResource(query) }
+            } else {
+                launch { }
+            }
 
             // 设置超时（只约束采集源）
             val searchWithTimeout = async {
                 withTimeout(SEARCH_TIMEOUT_MS) {
                     // 并发搜索所有常规采集源
                     resources.map { resource ->
-                        async { searchSingleResource(resource, query) }
+                        async { searchSingleResource(resource, query, excludeShortDrama = !includeShortDrama) }
                     }.awaitAll()
                 }
             }
@@ -273,11 +284,20 @@ object SearchService {
     /**
      * 搜索单个资源
      */
-    private suspend fun searchSingleResource(resource: SearchResource, query: String) {
+    private suspend fun searchSingleResource(
+        resource: SearchResource,
+        query: String,
+        excludeShortDrama: Boolean = false,
+    ) {
         try {
             // v2.9.42：单个采集源上限 12s（量子专线 19.2s / 暴风专线 33.0s 靠总预算兜住）
-            val results = withTimeout(SINGLE_SOURCE_TIMEOUT_MS) {
+            val rawResults = withTimeout(SINGLE_SOURCE_TIMEOUT_MS) {
                 DownstreamService.searchFromApi(resource, query)
+            }
+            val results = if (excludeShortDrama) {
+                rawResults.filter { !it.isStrictShortDramaSource }
+            } else {
+                rawResults
             }
 
             val completed = _completedSources.incrementAndGet()
@@ -409,6 +429,8 @@ object SearchService {
         attempt: Int = 1,
         /** v2.9.42：重试时短剧那一路已经跑过，不重复请求红果接口。 */
         skipShortDrama: Boolean = false,
+        /** 常规影视详情页搜源时传 true，拦截服务端返回的短剧源条目。 */
+        excludeShortDramaResults: Boolean = false,
         // v2.9.42：**必须显式标注 Unit**。本函数在 catch 里递归调用自己，
         //   若靠 `= withContext(...) {}` 推断返回类型，Kotlin 会报
         //   「Type checking has run into a recursive problem」编译失败。
@@ -470,7 +492,12 @@ object SearchService {
                     if ((code >= 500 || code == 429) && attempt < SSE_CONNECT_ATTEMPTS) {
                         Log.w(TAG, "服务端聚合返回 $code，第 $attempt/${SSE_CONNECT_ATTEMPTS} 次，换新连接重试")
                         delay(400L * attempt)
-                        serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                        serverAggregatedSearch(
+                            query,
+                            attempt + 1,
+                            skipShortDrama = true,
+                            excludeShortDramaResults = excludeShortDramaResults,
+                        )
                         return@withContext
                     }
                     val msg = if (code == 404)
@@ -544,6 +571,12 @@ object SearchService {
                                         } catch (e: Exception) {
                                             Log.w(TAG, "服务端搜索条目解析失败: ${e.message} payload=$el")
                                             null
+                                        }
+                                    }.let { list ->
+                                        if (excludeShortDramaResults) {
+                                            list.filter { !it.isStrictShortDramaSource }
+                                        } else {
+                                            list
                                         }
                                     }
                                     if (parsed.isNotEmpty()) {
@@ -621,7 +654,12 @@ object SearchService {
                 if (attempt < SSE_CONNECT_ATTEMPTS) {
                     _fallbackFired = false
                     delay(400L * attempt)
-                    serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                    serverAggregatedSearch(
+                        query,
+                        attempt + 1,
+                        skipShortDrama = true,
+                        excludeShortDramaResults = excludeShortDramaResults,
+                    )
                 } else {
                     _eventFlow.emit(SearchEvent.Error("服务端 ${FIRST_RESULT_FALLBACK_MS / 1000} 秒无响应，请检查网络后重试"))
                     _eventFlow.emit(SearchEvent.Complete)
@@ -641,7 +679,12 @@ object SearchService {
             if (attempt < SSE_CONNECT_ATTEMPTS) {
                 Log.w(TAG, "服务端 SSE 第 $attempt/${SSE_CONNECT_ATTEMPTS} 次建连/读取失败（${e.message}），换新连接重试")
                 delay(400L * attempt)
-                serverAggregatedSearch(query, attempt + 1, skipShortDrama = true)
+                serverAggregatedSearch(
+                    query,
+                    attempt + 1,
+                    skipShortDrama = true,
+                    excludeShortDramaResults = excludeShortDramaResults,
+                )
                 return@withContext
             }
 

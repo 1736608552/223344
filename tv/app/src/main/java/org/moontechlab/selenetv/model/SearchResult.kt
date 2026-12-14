@@ -30,6 +30,43 @@ data class SearchResult(
 val SearchResult.isShortDrama: Boolean
     get() = source == "hongguo" || source == "shortdrama" || typeName == "短剧" || sourceName.contains("精品短剧")
 
+private val SHORT_DRAMA_KEYS = setOf("hongguo", "shortdrama", "__shortdrama__", "duanju")
+private val SHORT_DRAMA_EXACT_NAMES = setOf("精品短剧", "红果短剧", "番茄短剧", "红果", "短剧")
+private val GENERAL_SITE_HINTS = listOf("影视", "综合", "电影", "电视", "剧集", "动漫", "综艺", "全网")
+
+/**
+ * 精准判断站点名是否为专用短剧源名（避免把「某某影视(电影电视剧短剧)」这类综合站误判为短剧专源）。
+ */
+fun isDedicatedShortDramaName(raw: String?): Boolean {
+    val s = raw.orEmpty().trim().lowercase()
+    if (s.isEmpty()) return false
+    if (s in SHORT_DRAMA_EXACT_NAMES) return true
+    if (GENERAL_SITE_HINTS.any { s.contains(it) }) return false
+    return s.endsWith("短剧")
+}
+
+/**
+ * 判断资源站配置本身是否为独立短剧源。
+ */
+fun isShortDramaResource(resource: SearchResource): Boolean {
+    val k = resource.key.trim().lowercase()
+    val f = resource.from.orEmpty().trim().lowercase()
+    if (k in SHORT_DRAMA_KEYS || f == "shortdrama" || f == "hongguo") return true
+    return isDedicatedShortDramaName(resource.name)
+}
+
+/**
+ * 精准判断搜索结果是否来自短剧源或短剧栏目（仅检 source / sourceName / typeName，不看 classType 题材串）。
+ */
+val SearchResult.isStrictShortDramaSource: Boolean
+    get() {
+        val s = source.trim().lowercase()
+        if (s in SHORT_DRAMA_KEYS) return true
+        if (isDedicatedShortDramaName(sourceName)) return true
+        val tn = typeName.orEmpty().trim().lowercase()
+        return tn == "短剧" || tn.endsWith("短剧")
+    }
+
 /**
  * 聚合搜索结果
  * 将相同标题、年份、类型的结果聚合到一起
@@ -122,8 +159,7 @@ fun titlesMatch(a: String, b: String): Boolean =
  * 生成聚合键
  */
 fun SearchResult.generateAggregateKey(): String {
-    val isShortDrama = source == "hongguo" || source == "shortdrama" || typeName == "短剧" || sourceName.contains("精品短剧")
-    if (isShortDrama) {
+    if (isStrictShortDramaSource) {
         return "${normalizeTitleForMatch(title)}_shortdrama"
     }
     val episodeCount = episodes.size.coerceAtLeast(1)

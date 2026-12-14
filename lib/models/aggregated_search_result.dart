@@ -1,5 +1,6 @@
 import 'package:luna_tv/models/search_result.dart';
 import 'package:luna_tv/models/video_info.dart';
+import 'package:luna_tv/utils/short_drama_filter.dart';
 
 /// 聚合搜索结果数据模型
 class AggregatedSearchResult {
@@ -30,7 +31,10 @@ class AggregatedSearchResult {
   /// 从搜索结果创建聚合结果
   factory AggregatedSearchResult.fromSearchResult(SearchResult result) {
     final type = result.episodes.length > 1 ? 'tv' : 'movie';
-    final key = '${result.title}_${result.year}_$type';
+    final baseKey = generateKey(result.title, result.year, result.episodes.length);
+    final key = ShortDramaFilter.isShortDramaResult(result)
+        ? '$baseKey$shortDramaKeySuffix'
+        : baseKey;
     
     Map<String, int> episodeCounts = {};
     episodeCounts[result.sourceName] = result.episodes.length;

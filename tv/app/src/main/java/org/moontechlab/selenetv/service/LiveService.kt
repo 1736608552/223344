@@ -22,11 +22,11 @@ object LiveService {
     private const val MAX_REDIRECTS = 5
 
     // 预编译正则
-    private val TVG_URL_REGEX = Regex("""(?:x-tvg-url|url-tvg)="([^"]*)"""")
-    private val TVG_ID_REGEX = Regex("""tvg-id="([^"]*)"""")
-    private val TVG_NAME_REGEX = Regex("""tvg-name="([^"]*)"""")
-    private val TVG_LOGO_REGEX = Regex("""tvg-logo="([^"]*)"""")
-    private val GROUP_TITLE_REGEX = Regex("""group-title="([^"]*)"""")
+    private val TVG_URL_REGEX = Regex("(?:x-tvg-url|url-tvg)=\"([^\"]*)\"")
+    private val TVG_ID_REGEX = Regex("tvg-id=\"([^\"]*)\"")
+    private val TVG_NAME_REGEX = Regex("tvg-name=\"([^\"]*)\"")
+    private val TVG_LOGO_REGEX = Regex("tvg-logo=\"([^\"]*)\"")
+    private val GROUP_TITLE_REGEX = Regex("group-title=\"([^\"]*)\"")
 
     // 缓存（线程安全：可能被多个协程并发读写不同源）
     @Volatile private var sourcesCache: CacheItem<List<LiveSource>>? = null
@@ -101,38 +101,43 @@ object LiveService {
     private fun fetchM3uContent(source: LiveSource): String {
         var url = source.url
         var redirects = 0
+        val reqClient = MediaHttp.newClient(
+            connectTimeoutMs = TIMEOUT.toLong(),
+            readTimeoutMs = TIMEOUT.toLong(),
+            followRedirects = false,
+        )
         while (true) {
-            val connection = URL(url).openConnection() as HttpURLConnection
-            connection.requestMethod = "GET"
-            connection.connectTimeout = TIMEOUT
-            connection.readTimeout = TIMEOUT
-            connection.setRequestProperty(
-                "User-Agent",
-                source.ua.ifEmpty { "AptvPlayer/1.4.10" }
-            )
+            val req = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", source.ua.ifEmpty { "AptvPlayer/1.4.10" })
+                .get()
+                .build()
 
-            try {
-                val statusCode = connection.responseCode
-                // 手动处理跨协议重定向：HttpURLConnection 默认不跟随 http<->https 跳转，
-                // 而很多 M3U 源会从 http 301 到 https，否则直接失败
+            var redirectedUrl: String? = null
+            reqClient.newCall(req).execute().use { resp ->
+                val statusCode = resp.code
+                // 手动处理跨协议重定向，与此前逻辑对齐（很多 M3U 源会从 http 301 到 https）
                 if (statusCode == 301 || statusCode == 302 || statusCode == 303 ||
                     statusCode == 307 || statusCode == 308
                 ) {
-                    val location = connection.getHeaderField("Location")
+                    val location = resp.header("Location")
                     if (location != null && redirects < MAX_REDIRECTS) {
-                        url = URL(URL(url), location).toString()
-                        redirects++
-                        continue
+                        redirectedUrl = URL(URL(url), location).toString()
                     }
                 }
-                if (statusCode != 200) {
-                    throw Exception("请求失败: $statusCode")
+                if (redirectedUrl == null) {
+                    if (statusCode != 200) {
+                        throw Exception("请求失败: $statusCode")
+                    }
+                    val stream = resp.body?.byteStream() ?: throw Exception("响应体为空")
+                    val bytes = stream.use { it.readBytesCapped(MAX_M3U_BYTES) }
+                    return decodeResponse(bytes)
                 }
-
-                val bytes = connection.inputStream.readBytesCapped(MAX_M3U_BYTES)
-                return decodeResponse(bytes)
-            } finally {
-                connection.disconnect()
+            }
+            if (redirectedUrl != null) {
+                url = redirectedUrl!!
+                redirects++
+                continue
             }
         }
     }

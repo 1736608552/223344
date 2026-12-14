@@ -1,5 +1,6 @@
 package org.moontechlab.lunatv
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -43,13 +44,17 @@ import java.util.concurrent.TimeUnit
  *   / 视频 m3u8 探测 / video_proxy_server 都不走这里. 视频 m3u8 播放
  *   走原生 libmpv (C 库), 完全独立.
  */
-class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHandler {
+class ImageHttpChannel(
+    messenger: BinaryMessenger,
+    context: Context? = null,
+) : MethodChannel.MethodCallHandler {
 
     companion object {
         const val CHANNEL = "org.moontechlab.lunatv/image_http"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val dohDns = MobileDohDns(context)
 
     // OkHttp client:
     //   - maxRequestsPerHost = 24: 避免大量同源海报 (如 image.jinyingimage.com) 排队拥塞 (默认只有 5)
@@ -58,6 +63,7 @@ class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHan
     //   - followRedirects(true): TMDB image URL 经常有 redirect (image.tmdb.org/t/p/...)
     //   - 重试: 不在 OkHttp 层做, 让 Dart [LunaImageHttp] 决定是否 fallback
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dns(dohDns)
         .dispatcher(Dispatcher().apply {
             maxRequests = 64
             maxRequestsPerHost = 24
@@ -119,7 +125,7 @@ class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHan
         // 优选 IP 解析:
         //   - 如果 Dart 给了 overrideHost + overrideIp, 给这个 hostname
         //     强制解析到 overrideIp (OkHttp 自定义 Dns)
-        //   - 否则走系统 DNS
+        //   - 否则走 MobileDohDns（开启时 DoH 解析，关闭或熔断时回退系统 DNS）
         val customDns = if (overrideHost != null && overrideIp != null && overrideHost == requestHost) {
             object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
@@ -127,10 +133,10 @@ class ImageHttpChannel(messenger: BinaryMessenger) : MethodChannel.MethodCallHan
                         return try {
                             listOf(InetAddress.getByName(overrideIp))
                         } catch (e: UnknownHostException) {
-                            Dns.SYSTEM.lookup(hostname)
+                            dohDns.lookup(hostname)
                         }
                     }
-                    return Dns.SYSTEM.lookup(hostname)
+                    return dohDns.lookup(hostname)
                 }
             }
         } else null

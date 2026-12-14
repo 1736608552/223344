@@ -7,6 +7,7 @@ import 'package:luna_tv/services/downstream_service.dart';
 import 'package:luna_tv/services/http_shared.dart';
 import 'package:luna_tv/services/user_data_service.dart';
 import 'package:luna_tv/services/local_mode_storage_service.dart';
+import 'package:luna_tv/utils/short_drama_filter.dart';
 
 /// 搜索服务
 class SearchService {
@@ -145,15 +146,22 @@ class SearchService {
 
   /// 同步搜索（本地搜索）
   /// 并发调用所有资源的搜索，返回所有结果
-  static Future<List<SearchResult>> searchSync(String query) async {
+  static Future<List<SearchResult>> searchSync(
+    String query, {
+    bool excludeShortDrama = false,
+  }) async {
     try {
       final effectiveQuery = resolveSearchAlias(query);
       // 获取搜索资源列表（使用缓存）
       final allResources = await _getSearchResourcesWithCache();
 
       // 过滤掉被禁用的资源
-      final resources =
-          allResources.where((resource) => !resource.disabled).toList();
+      final resources = allResources
+          .where((resource) =>
+              !resource.disabled &&
+              (!excludeShortDrama ||
+                  !ShortDramaFilter.isShortDramaResource(resource)))
+          .toList();
 
       if (resources.isEmpty) {
         return [];
@@ -176,7 +184,13 @@ class SearchService {
       final results = <SearchResult>[];
       for (int i = 0; i < allResults.length; i++) {
         if (allResults[i].isNotEmpty) {
-          results.addAll(allResults[i]);
+          if (excludeShortDrama) {
+            results.addAll(
+              allResults[i].where((r) => !ShortDramaFilter.isShortDramaResult(r)),
+            );
+          } else {
+            results.addAll(allResults[i]);
+          }
         }
       }
 
@@ -191,6 +205,7 @@ class SearchService {
   static Stream<List<SearchResult>> searchStream(
     String query, {
     Duration perSourceTimeout = const Duration(seconds: 12),
+    bool excludeShortDrama = false,
   }) {
     final controller = StreamController<List<SearchResult>>();
     () async {
@@ -198,7 +213,11 @@ class SearchService {
         final effectiveQuery = resolveSearchAlias(query);
         final allResources = await _getSearchResourcesWithCache();
         final resources = allResources
-            .where((r) => !r.disabled && r.api.trim().isNotEmpty)
+            .where((r) =>
+                !r.disabled &&
+                r.api.trim().isNotEmpty &&
+                (!excludeShortDrama ||
+                    !ShortDramaFilter.isShortDramaResource(r)))
             .toList();
         if (resources.isEmpty) {
           await controller.close();
@@ -206,10 +225,15 @@ class SearchService {
         }
         await Future.wait(resources.map((resource) async {
           try {
-            final res = await DownstreamService.searchFromApi(
+            final rawRes = await DownstreamService.searchFromApi(
               resource,
               effectiveQuery,
             ).timeout(perSourceTimeout);
+            final res = excludeShortDrama
+                ? rawRes
+                    .where((r) => !ShortDramaFilter.isShortDramaResult(r))
+                    .toList()
+                : rawRes;
             if (res.isNotEmpty && !controller.isClosed) {
               controller.add(res);
             }

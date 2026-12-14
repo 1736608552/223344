@@ -292,6 +292,30 @@ class _AppWrapperState extends State<AppWrapper> {
 ///   跟 web Node.js undici 默认行为对齐. 安全风险可接受 — app 只读源 API,
 ///   不传敏感信息, 用户主动配的源.
 class _AllowBadCertsOverrides extends HttpOverrides {
+  static Future<Socket> _connectWithDohIps(
+    String host,
+    int port,
+    List<String> ips,
+  ) async {
+    for (final ip in ips) {
+      try {
+        final addr = InternetAddress(ip, type: InternetAddressType.IPv4);
+        return await Socket.connect(
+          addr,
+          port,
+          timeout: const Duration(seconds: 5),
+        );
+      } catch (_) {
+        // 依次尝试其余解析 IP
+      }
+    }
+    return Socket.connect(
+      host,
+      port,
+      timeout: const Duration(seconds: 8),
+    );
+  }
+
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final client = super.createHttpClient(context)
@@ -311,28 +335,15 @@ class _AllowBadCertsOverrides extends HttpOverrides {
           if (proxyHost == null &&
               UserDataService.getDohEnabledSync() &&
               !DohService.isDohEndpointHost(uri.host)) {
-            final ip = await DohService.resolveHost(uri.host);
-            if (ip != null && ip.isNotEmpty) {
+            final ips = await DohService.resolveHostAll(uri.host);
+            if (ips.isNotEmpty) {
               if (isHttps) {
                 Future<Socket> connectSecureWithFallback() async {
-                  Socket raw;
-                  try {
-                    final addr = InternetAddress(
-                      ip,
-                      type: InternetAddressType.IPv4,
-                    );
-                    raw = await Socket.connect(
-                      addr,
-                      targetPort,
-                      timeout: const Duration(seconds: 5),
-                    );
-                  } catch (_) {
-                    raw = await Socket.connect(
-                      uri.host,
-                      targetPort,
-                      timeout: const Duration(seconds: 8),
-                    );
-                  }
+                  final raw = await _connectWithDohIps(
+                    uri.host,
+                    targetPort,
+                    ips,
+                  );
                   return SecureSocket.secure(
                     raw,
                     host: uri.host,
@@ -345,28 +356,8 @@ class _AllowBadCertsOverrides extends HttpOverrides {
                   () {},
                 );
               } else {
-                Future<Socket> connectPlainWithFallback() async {
-                  try {
-                    final addr = InternetAddress(
-                      ip,
-                      type: InternetAddressType.IPv4,
-                    );
-                    return await Socket.connect(
-                      addr,
-                      targetPort,
-                      timeout: const Duration(seconds: 5),
-                    );
-                  } catch (_) {
-                    return await Socket.connect(
-                      uri.host,
-                      targetPort,
-                      timeout: const Duration(seconds: 8),
-                    );
-                  }
-                }
-
                 return ConnectionTask.fromSocket(
-                  connectPlainWithFallback(),
+                  _connectWithDohIps(uri.host, targetPort, ips),
                   () {},
                 );
               }

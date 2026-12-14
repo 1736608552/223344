@@ -21,6 +21,7 @@
 import 'dart:math' as math;
 
 import 'package:luna_tv/models/search_result.dart';
+import 'package:luna_tv/utils/short_drama_filter.dart';
 
 class SearchResultRanker {
   SearchResultRanker._();
@@ -393,10 +394,14 @@ class SearchResultRanker {
     required String query,
     String expectedYear = '',
     String? doubanId,
+    bool excludeShortDrama = false,
     void Function(String message)? log,
   }) {
-    final playable =
-        raw.where((r) => r.episodes.isNotEmpty).toList(growable: false);
+    final playable = raw
+        .where((r) =>
+            r.episodes.isNotEmpty &&
+            (!excludeShortDrama || !ShortDramaFilter.isShortDramaResult(r)))
+        .toList(growable: false);
     if (playable.isEmpty) return const [];
 
     // ① 豆瓣 ID 强匹配（对齐 TV matchesContent 的三路判断）

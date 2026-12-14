@@ -7,6 +7,7 @@ import 'package:luna_tv/services/page_cache_service.dart';
 import 'package:luna_tv/services/theme_service.dart';
 import 'package:luna_tv/utils/device_utils.dart';
 import 'package:luna_tv/utils/font_utils.dart';
+import 'package:luna_tv/utils/short_drama_filter.dart';
 import 'package:luna_tv/widgets/video_card.dart';
 import 'package:luna_tv/widgets/video_menu_bottom_sheet.dart';
 
@@ -82,9 +83,8 @@ class _SearchResultAggGridState extends State<SearchResultAggGrid>
         result.year, 
         result.episodes.length
       );
-      // v2.7.97: 红果短剧独立成卡 (不跟采集源同名剧合并), 见
-      //   AggregatedSearchResult.isShortDramaCard 的注释.
-      final key = AggregatedSearchResult.isShortDramaSource(result.source)
+      // v2.7.97+: 短剧源结果独立成卡 (不跟采集源同名普通剧集/电影合并)
+      final key = ShortDramaFilter.isShortDramaResult(result)
           ? '$baseKey${AggregatedSearchResult.shortDramaKeySuffix}'
           : baseKey;
       

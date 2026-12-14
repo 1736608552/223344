@@ -3,8 +3,10 @@ package org.moontechlab.selenetv.service
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -41,6 +43,43 @@ object MediaHttp {
         try {
             client.connectionPool.evictAll()
         } catch (_: Throwable) {}
+    }
+
+    /**
+     * 基于共享 [httpClient] 派生独立超时/重定向配置的客户端，复用连接池、trust-all 与 [DohDns]。
+     */
+    fun newClient(
+        connectTimeoutMs: Long,
+        readTimeoutMs: Long,
+        callTimeoutMs: Long = 0L,
+        followRedirects: Boolean = true,
+    ): OkHttpClient {
+        val builder = client.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .followRedirects(followRedirects)
+            .followSslRedirects(followRedirects)
+        if (callTimeoutMs > 0L) {
+            builder.callTimeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        }
+        return builder.build()
+    }
+
+    /**
+     * 轻量级同步 GET 请求，统一走共享连接池与 [DohDns]。
+     */
+    fun httpGet(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Int = 10_000,
+    ): Pair<Int, String> {
+        val reqClient = newClient(timeoutMs.toLong(), timeoutMs.toLong())
+        val reqBuilder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        reqClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            return resp.code to body
+        }
     }
 
     private fun createUnsafeOkHttpClient(): OkHttpClient {

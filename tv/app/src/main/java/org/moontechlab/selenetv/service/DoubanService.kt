@@ -111,27 +111,11 @@ class DoubanService private constructor(private val context: Context) {
         url: String,
         headers: Map<String, String> = emptyMap()
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = TIMEOUT_MS
-            connection.readTimeout = TIMEOUT_MS
-            
-            headers.forEach { (key, value) ->
-                connection.setRequestProperty(key, value)
-            }
-            
-            val responseCode = connection.responseCode
-            val responseBody = if (responseCode == HttpURLConnection.HTTP_OK) {
-                connection.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                connection.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-            }
-            
-            responseCode to responseBody
-        } finally {
-            connection.disconnect()
-        }
+        MediaHttp.httpGet(
+            url = url,
+            headers = headers,
+            timeoutMs = TIMEOUT_MS,
+        )
     }
     
     /**

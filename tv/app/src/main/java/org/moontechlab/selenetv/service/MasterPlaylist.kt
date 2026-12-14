@@ -25,16 +25,15 @@ package org.moontechlab.selenetv.service
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.moontechlab.selenetv.proxy.UaPool
-import java.util.concurrent.TimeUnit
 
 object MasterPlaylist {
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(2, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
-            .callTimeout(6, TimeUnit.SECONDS)
-            .build()
+        MediaHttp.newClient(
+            connectTimeoutMs = 2_000L,
+            readTimeoutMs = 4_000L,
+            callTimeoutMs = 6_000L,
+        )
     }
 
     data class Variant(

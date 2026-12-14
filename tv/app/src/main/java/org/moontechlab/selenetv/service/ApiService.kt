@@ -24,7 +24,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * API 异常类
@@ -80,57 +82,55 @@ object ApiService {
     }
 
     /**
-     * 创建 HTTP 连接
+     * 通过 [MediaHttp] 发起带认证与超时控制的请求（复用共享连接池并支持 DohDns）。
      */
-    private fun createConnection(
+    private fun executeRequest(
         url: String,
         method: String,
-        includeAuth: Boolean = true
-    ): HttpURLConnection {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.requestMethod = method
-        connection.connectTimeout = TIMEOUT
-        connection.readTimeout = TIMEOUT
-        connection.setRequestProperty("Content-Type", "application/json")
-        connection.setRequestProperty("Accept", "application/json")
+        jsonBody: String? = null,
+        includeAuth: Boolean = true,
+    ): String {
+        val reqClient = MediaHttp.newClient(TIMEOUT.toLong(), TIMEOUT.toLong())
+        val builder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
 
         if (includeAuth) {
-            val cookies = getCookies()
-            connection.setRequestProperty("Cookie", cookies)
+            builder.header("Cookie", getCookies())
         }
 
-        return connection
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        when (method.uppercase()) {
+            "POST" -> builder.post((jsonBody ?: "").toRequestBody(mediaType))
+            "DELETE" -> builder.delete()
+            else -> builder.get()
+        }
+
+        reqClient.newCall(builder.build()).execute().use { resp ->
+            val statusCode = resp.code
+            if (statusCode == 401) {
+                throw ApiException("登录状态失效，请重新登录", statusCode)
+            }
+            if (statusCode < 200 || statusCode >= 300) {
+                val errorMessage = when (statusCode) {
+                    400 -> "请求参数错误"
+                    403 -> "没有权限访问"
+                    404 -> "请求的资源不存在"
+                    500 -> "服务器内部错误"
+                    else -> "网络请求失败 ($statusCode)"
+                }
+                throw ApiException(errorMessage, statusCode)
+            }
+            return resp.body?.string().orEmpty()
+        }
     }
 
-    /**
-     * 处理响应，失败时抛出 ApiException
-     */
-    private fun <T> handleResponse(
-        connection: HttpURLConnection,
-        transform: ((JsonObject) -> T)? = null
+    private fun <T> parseResponseText(
+        responseText: String,
+        transform: ((JsonObject) -> T)? = null,
     ): T {
-        val statusCode = connection.responseCode
-
-        // 处理401未授权
-        if (statusCode == 401) {
-            throw ApiException("登录状态失效，请重新登录", statusCode)
-        }
-
-        // 处理其他错误状态码
-        if (statusCode < 200 || statusCode >= 300) {
-            val errorMessage = when (statusCode) {
-                400 -> "请求参数错误"
-                403 -> "没有权限访问"
-                404 -> "请求的资源不存在"
-                500 -> "服务器内部错误"
-                else -> "网络请求失败 ($statusCode)"
-            }
-            throw ApiException(errorMessage, statusCode)
-        }
-
-        // 处理成功响应
         return try {
-            val responseText = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             if (transform != null) {
                 val jsonObject = json.parseToJsonElement(responseText).jsonObject
                 transform(jsonObject)
@@ -141,9 +141,7 @@ object ApiService {
         } catch (e: ApiException) {
             throw e
         } catch (e: Exception) {
-            throw ApiException("响应数据解析失败: ${e.message}", statusCode)
-        } finally {
-            connection.disconnect()
+            throw ApiException("响应数据解析失败: ${e.message}", 200)
         }
     }
 
@@ -165,8 +163,8 @@ object ApiService {
             url = "$url?$params"
         }
 
-        val connection = createConnection(url, "GET")
-        return handleResponse(connection, transform)
+        val responseText = executeRequest(url, "GET")
+        return parseResponseText(responseText, transform)
     }
 
     /**
@@ -178,21 +176,14 @@ object ApiService {
         transform: ((JsonObject) -> T)? = null
     ): T {
         val url = buildUrl(endpoint)
-        val connection = createConnection(url, "POST")
-        connection.doOutput = true
-
-        if (body != null) {
-            val jsonBody = json.encodeToString(
+        val jsonBody = if (body != null) {
+            json.encodeToString(
                 JsonObject.serializer(),
                 buildJsonObject(body)
             )
-            OutputStreamWriter(connection.outputStream).use { writer ->
-                writer.write(jsonBody)
-                writer.flush()
-            }
-        }
-
-        return handleResponse(connection, transform)
+        } else null
+        val responseText = executeRequest(url, "POST", jsonBody = jsonBody)
+        return parseResponseText(responseText, transform)
     }
 
     /**
@@ -203,8 +194,8 @@ object ApiService {
         transform: ((JsonObject) -> T)? = null
     ): T {
         val url = buildUrl(endpoint)
-        val connection = createConnection(url, "DELETE")
-        return handleResponse(connection, transform)
+        val responseText = executeRequest(url, "DELETE")
+        return parseResponseText(responseText, transform)
     }
 
     /**
@@ -289,23 +280,11 @@ object ApiService {
      */
     fun getSearchHistory(): List<String> {
         val url = buildUrl("/api/searchhistory")
-        val connection = createConnection(url, "GET")
-        
-        val statusCode = connection.responseCode
-        if (statusCode == 401) {
-            throw ApiException("登录状态失效，请重新登录", statusCode)
-        }
-        if (statusCode < 200 || statusCode >= 300) {
-            throw ApiException("网络请求失败 ($statusCode)", statusCode)
-        }
-        
+        val responseText = executeRequest(url, "GET")
         return try {
-            val responseText = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             json.decodeFromString<List<String>>(responseText)
         } catch (e: Exception) {
-            throw ApiException("响应数据解析失败: ${e.message}", statusCode)
-        } finally {
-            connection.disconnect()
+            throw ApiException("响应数据解析失败: ${e.message}", 200)
         }
     }
 
@@ -315,26 +294,11 @@ object ApiService {
      */
     fun addSearchHistory(query: String) {
         val url = buildUrl("/api/searchhistory")
-        val connection = createConnection(url, "POST")
-        connection.doOutput = true
-        
         val jsonBody = json.encodeToString(
             JsonObject.serializer(),
             buildJsonObject(mapOf("keyword" to query))
         )
-        OutputStreamWriter(connection.outputStream).use { writer ->
-            writer.write(jsonBody)
-            writer.flush()
-        }
-        
-        val statusCode = connection.responseCode
-        if (statusCode == 401) {
-            throw ApiException("登录状态失效，请重新登录", statusCode)
-        }
-        if (statusCode < 200 || statusCode >= 300) {
-            throw ApiException("网络请求失败 ($statusCode)", statusCode)
-        }
-        connection.disconnect()
+        executeRequest(url, "POST", jsonBody = jsonBody)
     }
 
     /**
@@ -439,18 +403,9 @@ object ApiService {
      */
     fun getLiveSources(): List<LiveSource> {
         val url = buildUrl("/api/live/sources")
-        val connection = createConnection(url, "GET")
-
-        val statusCode = connection.responseCode
-        if (statusCode == 401) {
-            throw ApiException("登录状态失效，请重新登录", statusCode)
-        }
-        if (statusCode < 200 || statusCode >= 300) {
-            throw ApiException("网络请求失败 ($statusCode)", statusCode)
-        }
+        val responseText = executeRequest(url, "GET")
 
         return try {
-            val responseText = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             val rootObj = json.parseToJsonElement(responseText).jsonObject
             val dataArray = rootObj["data"]?.jsonArray ?: return emptyList()
 
@@ -476,9 +431,7 @@ object ApiService {
         } catch (e: ApiException) {
             throw e
         } catch (e: Exception) {
-            throw ApiException("响应数据解析失败: ${e.message}", statusCode)
-        } finally {
-            connection.disconnect()
+            throw ApiException("响应数据解析失败: ${e.message}", 200)
         }
     }
 
@@ -490,25 +443,14 @@ object ApiService {
      */
     fun getSearchResources(): List<SearchResource> {
         val url = buildUrl("/api/search/resources")
-        val connection = createConnection(url, "GET")
-        
-        val statusCode = connection.responseCode
-        if (statusCode == 401) {
-            throw ApiException("登录状态失效，请重新登录", statusCode)
-        }
-        if (statusCode < 200 || statusCode >= 300) {
-            throw ApiException("网络请求失败 ($statusCode)", statusCode)
-        }
-        
+        val responseText = executeRequest(url, "GET")
+
         return try {
-            val responseText = connection.inputStream.bufferedReader().use(BufferedReader::readText)
             val list = json.decodeFromString<List<SearchResource>>(responseText)
             org.moontechlab.selenetv.data.local.LocalStore.saveServerSourcesBackup(list)
             list
         } catch (e: Exception) {
-            throw ApiException("响应数据解析失败: ${e.message}", statusCode)
-        } finally {
-            connection.disconnect()
+            throw ApiException("响应数据解析失败: ${e.message}", 200)
         }
     }
 

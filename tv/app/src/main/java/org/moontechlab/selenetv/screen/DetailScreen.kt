@@ -53,6 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
+import org.moontechlab.selenetv.model.isStrictShortDramaSource
 import org.moontechlab.selenetv.model.titlesMatch
 import org.moontechlab.selenetv.model.SourceSpeed
 import org.moontechlab.selenetv.model.SpeedTestState
@@ -144,16 +145,19 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     BackHandler { onBack() }
 
-    // 入口接受规则
-    fun accept(result: SearchResult): Boolean = when (entry) {
-        is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
-        is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
-        // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
-        //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
-        //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
-        is DetailEntry.History ->
-            SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
-        is DetailEntry.SearchAggregate -> false
+    // 入口接受规则（常规影视入口严格拒绝短剧源条目）
+    fun accept(result: SearchResult): Boolean {
+        if (result.isStrictShortDramaSource) return false
+        return when (entry) {
+            is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
+            is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
+            // History 用宽松匹配：记录里存的是 hero（豆瓣）标题，采集站 vod_name 是另一套命名，
+            //   严格相等会把整部剧全丢掉（详见 SourceFilter.matchesHistory 注释）。
+            //   已知锚点（入口 source+id 直取到的 doubanId）时，ID 优先于标题，杜绝串片。
+            is DetailEntry.History ->
+                SourceFilter.matchesHistory(result, entry.title, entry.year, anchorDoubanId)
+            is DetailEntry.SearchAggregate -> false
+        }
     }
 
     // 锚点自证统一走 SourceFilter.titlesLookSame（见 effect 0 的直取闸门与 5B 的末端自证）。
@@ -238,7 +242,12 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
         when (entry) {
             is DetailEntry.SearchAggregate -> {
-                rawResults = entry.agg.originalResults.filter { !ContentFilterService.shouldFilter(it.typeName) }
+                val orig = entry.agg.originalResults
+                val isDedicatedShortAgg = orig.isNotEmpty() && orig.all { it.isStrictShortDramaSource }
+                rawResults = orig.filter {
+                    (isDedicatedShortAgg || !it.isStrictShortDramaSource) &&
+                        !ContentFilterService.shouldFilter(it.typeName)
+                }
                 state = state.copy(sourcesComplete = true)
             }
             else -> {
@@ -277,7 +286,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                         val byTitle = SourceFilter.titlesLookSame(vodName, historyEntry.title)
                         val bySearchTitle = historyEntry.searchTitle.isNotBlank() &&
                             SourceFilter.titlesLookSame(vodName, historyEntry.searchTitle)
-                        val credible = localDetail != null && (byTitle || bySearchTitle)
+                        val credible = localDetail != null &&
+                            !localDetail.isStrictShortDramaSource &&
+                            (byTitle || bySearchTitle)
                         if (localDetail != null && !credible) {
                             Log.w(
                                 "DetailAnchor",
@@ -393,7 +404,9 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
                 SearchService.eventFlow
                     .onSubscription {
-                        scope.launch(Dispatchers.IO) { SearchService.startSearch(query) }
+                        scope.launch(Dispatchers.IO) {
+                            SearchService.startSearch(query, includeShortDrama = false)
+                        }
                     }
                     .collect { event ->
                         when (event) {
@@ -461,15 +474,10 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     LaunchedEffect(rawResults, state.sourcesComplete, entry, anchorDoubanId) {
         val displayed = when (entry) {
             is DetailEntry.History -> {
-                // 从播放记录/收藏夹进入：按「宽松标题匹配」保留全量已命中源，避免聚合拆组丢失其余十几个源。
-                //   入口对应的源(source+id) 优先保留并稳定排到首位 —— 但 v2.9.29 起它也要过片名自证：
-                //   采集站的 id 会复用/漂移，记录里的 source+id 可能指向另一部片
-                //   （现场：ukuapi88/69775 是「ONE DAY 平安夜的风波」，而入口是「提欧奥特曼」）。
-                //   把这种源留在列表首位，用户点开播的就是错片 —— 自证与锚点同口径。
-                //   锚点（doubanId）已知时，带不同豆瓣 ID 的结果一律剔除：那是**确定**的别的影片。
                 val entryKey = "${entry.source}+${entry.id}"
                 val entrySearchTitle = entry.searchTitle
                 rawResults.filter {
+                    if (it.isStrictShortDramaSource) return@filter false
                     val looksLikeEntry = SourceFilter.titlesLookSame(it.title, entry.title) ||
                         (entrySearchTitle.isNotBlank() &&
                             SourceFilter.titlesLookSame(it.title, entrySearchTitle))
@@ -477,13 +485,8 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                         SourceFilter.matchesHistory(it, entry.title, entry.year, anchorDoubanId)
                 }.sortedByDescending { sourceKey(it) == entryKey }
             }
-            else -> rawResults.filter {
-                when (entry) {
-                    is DetailEntry.Douban -> SourceFilter.matchesContent(it, entry.doubanId, entry.title, anchorYear)
-                    is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(it, entry.title, entry.year)
-                    else -> true
-                }
-            }
+            is DetailEntry.SearchAggregate -> rawResults
+            else -> rawResults.filter { accept(it) }
         }
         // 统一按 source+id 去重：SearchAggregate 快照与 History 回退未经搜索流的去重，
         // 同一源可能重复出现；distinctBy 幂等，对已去重的搜索结果无副作用。

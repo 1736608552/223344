@@ -33,6 +33,7 @@ import 'package:luna_tv/services/local_mode_storage_service.dart';
 import 'package:luna_tv/services/exo_player_backend.dart';
 import 'package:luna_tv/services/duanju_media_kit_backend.dart';
 import 'package:luna_tv/widgets/duanju_media_kit_view.dart';
+import 'package:luna_tv/models/aggregated_search_result.dart';
 import 'package:luna_tv/models/douban_movie.dart';
 import 'package:luna_tv/models/play_record.dart';
 import 'package:luna_tv/models/search_result.dart';
@@ -40,6 +41,7 @@ import 'package:luna_tv/models/video_info.dart';
 import 'package:luna_tv/services/theme_service.dart';
 import 'package:luna_tv/services/luna_cache_manager.dart';
 import 'package:luna_tv/utils/image_url.dart';
+import 'package:luna_tv/utils/short_drama_filter.dart';
 import 'package:luna_tv/widgets/douban_detail_header.dart';
 import 'package:luna_tv/widgets/dlna_device_dialog.dart';
 import 'package:luna_tv/widgets/favorites_grid.dart';
@@ -3140,12 +3142,18 @@ class _PlayerScreenState extends State<PlayerScreen>
       //   逻辑（doubanId 逐条并集 → 宽松标题 → 严格标题 → 多数年份重算）
       //   由 tool/source_filter_probe.dart 离线钉住，避免这里改出「手机 3 源
       //   / TV 十几源」这种只能靠人肉发现的分叉。
+      final isShortDramaEntry =
+          ShortDramaFilter.isShortDramaSourceKey(widget.videoInfo.source) ||
+          ShortDramaFilter.isShortDramaSourceKey(widget.preferredSource) ||
+          widget.videoInfo.id.endsWith(AggregatedSearchResult.shortDramaKeySuffix);
+
       List<SearchResult> filterCandidates(List<SearchResult> raw) =>
           SearchResultRanker.pickPlayableSources(
             raw: raw,
             query: title,
             expectedYear: widget.videoInfo.year,
             doubanId: widget.videoInfo.doubanId,
+            excludeShortDrama: !isShortDramaEntry,
             // DiaryService.add 是 Future<void>，包一层显式丢弃，避免类型擦边
             log: (String m) {
               DiaryService.add(m);
@@ -3154,7 +3162,13 @@ class _PlayerScreenState extends State<PlayerScreen>
 
       void applyBatch(List<SearchResult> incoming) {
         if (!mounted || incoming.isEmpty) return;
-        allRaw.addAll(incoming);
+        final acceptedIncoming = isShortDramaEntry
+            ? incoming
+            : incoming
+                .where((r) => !ShortDramaFilter.isShortDramaResult(r))
+                .toList();
+        if (acceptedIncoming.isEmpty) return;
+        allRaw.addAll(acceptedIncoming);
 
         // 钉死的入口条与其余条分开处理：前者原样保留，后者照旧走标题/年份过滤。
         final pinned = <SearchResult>[];
@@ -3276,7 +3290,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
 
       if (useLocalDirect) {
-        await for (final batch in SearchService.searchStream(title)) {
+        await for (final batch in SearchService.searchStream(
+          title,
+          excludeShortDrama: !isShortDramaEntry,
+        )) {
           if (!mounted) return;
           applyBatch(batch);
         }
@@ -3290,7 +3307,10 @@ class _PlayerScreenState extends State<PlayerScreen>
           DiaryService.add(
               '[SourceFilter] 启动客户端流式直连多源并发对冲搜索 (SearchService.searchStream)...');
           localStreamFut = () async {
-            await for (final batch in SearchService.searchStream(title)) {
+            await for (final batch in SearchService.searchStream(
+              title,
+              excludeShortDrama: !isShortDramaEntry,
+            )) {
               if (!mounted) return;
               applyBatch(batch);
             }

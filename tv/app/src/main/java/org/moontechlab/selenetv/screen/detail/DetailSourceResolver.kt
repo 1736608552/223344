@@ -2,6 +2,7 @@ package org.moontechlab.selenetv.screen.detail
 
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.aggregateSearchResults
+import org.moontechlab.selenetv.model.isStrictShortDramaSource
 
 /**
  * 详情页源列表的纯逻辑辅助。
@@ -61,6 +62,7 @@ object DetailSourceResolver {
     ): List<SearchResult> {
         val entryKey = "$source+$id"
         return results.filter { r ->
+            if (r.isStrictShortDramaSource) return@filter false
             // 片名必须能自证是同一部 —— source+id 也不例外（v2.9.29）。
             //   采集站的 id 会复用/漂移：「ukuapi88/69775」直取回来的是「ONE DAY 平安夜的风波」，
             //   而入口是「提欧奥特曼」。这种条目带着**错片的 doubanId**，

@@ -124,25 +124,20 @@ object SubscriptionService {
         if (scheme != "http" && scheme != "https") {
             throw SubscriptionException("订阅链接协议不支持（仅 http/https）")
         }
-        val conn = u.openConnection() as java.net.HttpURLConnection
-        // 自签证书：沿用项目约定，HTTPS 时信任所有 + 跳过 hostname 校验
-        if (conn is javax.net.ssl.HttpsURLConnection) {
-            conn.sslSocketFactory = trustAllSslSocketFactory()
-            conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
-        }
-        conn.requestMethod = "GET"
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        try {
-            val code = conn.responseCode
+        val reqClient = MediaHttp.newClient(
+            connectTimeoutMs = 10_000L,
+            readTimeoutMs = 10_000L,
+            followRedirects = false,
+        )
+        val req = okhttp3.Request.Builder().url(url).get().build()
+        reqClient.newCall(req).execute().use { resp ->
+            val code = resp.code
             if (code != 200) throw SubscriptionException("获取订阅内容失败 ($code)")
-            return conn.inputStream.use { input ->
+            val stream = resp.body?.byteStream() ?: throw SubscriptionException("订阅内容为空")
+            return stream.use { input ->
                 val capped = readBytesCapped(input, MAX_SUBSCRIPTION_BYTES)
                 String(capped, Charsets.UTF_8).trim()
             }
-        } finally {
-            try { conn.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -163,16 +158,5 @@ object SubscriptionService {
             buf.write(tmp, 0, n)
         }
         return buf.toByteArray()
-    }
-
-    private fun trustAllSslSocketFactory(): javax.net.ssl.SSLSocketFactory {
-        val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-        })
-        val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
-        ctx.init(null, tm, java.security.SecureRandom())
-        return ctx.socketFactory
     }
 }
