@@ -6,6 +6,7 @@ import org.junit.Test
 import org.moontechlab.selenetv.model.SearchResource
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDramaResource
+import org.moontechlab.selenetv.model.isShortDramaSourceKey
 import org.moontechlab.selenetv.model.isStrictShortDramaSource
 
 /**
@@ -86,5 +87,14 @@ class ShortDramaIsolationTest {
             year = "2025",
         )
         assertTrue(pool.size == 1 && pool.first().source == "lzzy")
+    }
+
+    @Test
+    fun `首页热门短剧与历史短剧入口不可被常规短剧隔离误伤`() {
+        assertTrue(isShortDramaSourceKey("hongguo"))
+        assertTrue(isShortDramaSourceKey("shortdrama"))
+        assertTrue(isShortDramaSourceKey("__shortdrama__"))
+        assertFalse(isShortDramaSourceKey("lzzy"))
+        assertFalse(isShortDramaSourceKey("douban"))
     }
 }

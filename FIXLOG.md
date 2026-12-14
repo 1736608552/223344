@@ -1,5 +1,15 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.49 (2026-12-14)
+
+### 修复：首页「热门短剧」与「历史记录」短剧源被常规隔离误过滤（显示没有找到可用的播放源）
+
+- **根因**：TV 端「首页热门短剧」与「历史/收藏中的红果短剧」进入详情页均走 `DetailEntry.History(source = "hongguo", ...)`。`v2.9.48` 在 `DetailScreen` 展示源过滤（`is DetailEntry.History ->`）未先区分入口是否为短剧，导致注入的 `hongguoSource` 被 `isStrictShortDramaSource` 误清零。
+- **修复**：
+  - TV 端（`SearchResult.kt` / `DetailScreen.kt`）：抽取 `isShortDramaSourceKey` 与 `isShortDramaEntry` 入口判定，首页热门短剧、历史/收藏红果短剧、搜索页短剧卡及历史直取证实为短剧的记录全链路放行，不再过滤其自身或短剧源；
+  - 手机端（`player_screen.dart`）：历史直取的 `isPinned(r)` 条目免受短剧拦截，若证实其自身为短剧则自动放行短剧换源；
+  - 豆瓣（剧集/电影/综艺）、Bangumi（动漫）及常规影视搜索卡仍严格隔离短剧源。
+
 ## v2.9.48 (2026-12-14)
 
 ### 1. DoH 防污染功能双端对齐（各取所长）

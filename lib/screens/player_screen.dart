@@ -3142,7 +3142,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       //   逻辑（doubanId 逐条并集 → 宽松标题 → 严格标题 → 多数年份重算）
       //   由 tool/source_filter_probe.dart 离线钉住，避免这里改出「手机 3 源
       //   / TV 十几源」这种只能靠人肉发现的分叉。
-      final isShortDramaEntry =
+      bool isShortDramaEntry =
           ShortDramaFilter.isShortDramaSourceKey(widget.videoInfo.source) ||
           ShortDramaFilter.isShortDramaSourceKey(widget.preferredSource) ||
           widget.videoInfo.id.endsWith(AggregatedSearchResult.shortDramaKeySuffix);
@@ -3162,10 +3162,19 @@ class _PlayerScreenState extends State<PlayerScreen>
 
       void applyBatch(List<SearchResult> incoming) {
         if (!mounted || incoming.isEmpty) return;
+        // 历史直取到入口自身对应的源时若确认其本身就是短剧，则自动放行短剧换源
+        if (!isShortDramaEntry) {
+          for (final r in incoming) {
+            if (isPinned(r) && ShortDramaFilter.isShortDramaResult(r)) {
+              isShortDramaEntry = true;
+              break;
+            }
+          }
+        }
         final acceptedIncoming = isShortDramaEntry
             ? incoming
             : incoming
-                .where((r) => !ShortDramaFilter.isShortDramaResult(r))
+                .where((r) => isPinned(r) || !ShortDramaFilter.isShortDramaResult(r))
                 .toList();
         if (acceptedIncoming.isEmpty) return;
         allRaw.addAll(acceptedIncoming);

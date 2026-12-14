@@ -35,6 +35,12 @@ private val SHORT_DRAMA_EXACT_NAMES = setOf("精品短剧", "红果短剧", "番
 private val GENERAL_SITE_HINTS = listOf("影视", "综合", "电影", "电视", "剧集", "动漫", "综艺", "全网")
 
 /**
+ * 判断 source key 是否属于专用短剧源标识。
+ */
+fun isShortDramaSourceKey(source: String?): Boolean =
+    source.orEmpty().trim().lowercase() in SHORT_DRAMA_KEYS
+
+/**
  * 精准判断站点名是否为专用短剧源名（避免把「某某影视(电影电视剧短剧)」这类综合站误判为短剧专源）。
  */
 fun isDedicatedShortDramaName(raw: String?): Boolean {

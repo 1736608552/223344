@@ -53,6 +53,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.moontechlab.selenetv.model.PlayRecord
 import org.moontechlab.selenetv.model.SearchResult
 import org.moontechlab.selenetv.model.isShortDrama
+import org.moontechlab.selenetv.model.isShortDramaSourceKey
 import org.moontechlab.selenetv.model.isStrictShortDramaSource
 import org.moontechlab.selenetv.model.titlesMatch
 import org.moontechlab.selenetv.model.SourceSpeed
@@ -145,9 +146,19 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
 
     BackHandler { onBack() }
 
-    // 入口接受规则（常规影视入口严格拒绝短剧源条目）
+    // 入口是否为短剧（首页热门短剧 / 短剧专区 / 历史里的红果短剧 / 搜索页短剧卡 / 历史直取证实为短剧的条目）
+    var historyIsShortDrama by remember(entry) {
+        mutableStateOf(entry is DetailEntry.History && isShortDramaSourceKey(entry.source))
+    }
+    val isSearchAggShortDrama = (entry as? DetailEntry.SearchAggregate)?.agg?.originalResults?.let { orig ->
+        orig.any { it.source == "hongguo" || it.source == "shortdrama" || it.sourceName.contains("精品短剧") } ||
+            (orig.isNotEmpty() && orig.all { it.isStrictShortDramaSource })
+    } ?: false
+    val isShortDramaEntry = historyIsShortDrama || isSearchAggShortDrama
+
+    // 入口接受规则（仅常规影视入口严格拒绝短剧源条目；短剧入口全放行）
     fun accept(result: SearchResult): Boolean {
-        if (result.isStrictShortDramaSource) return false
+        if (!isShortDramaEntry && result.isStrictShortDramaSource) return false
         return when (entry) {
             is DetailEntry.Douban -> SourceFilter.matchesContent(result, entry.doubanId, entry.title, anchorYear)
             is DetailEntry.Bangumi -> SourceFilter.matchesByTitleYear(result, entry.title, entry.year)
@@ -172,7 +183,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
         val dramaSourceFromSearch = (entry as? DetailEntry.SearchAggregate)?.agg?.originalResults?.firstOrNull {
             it.source == "hongguo" || it.source == "shortdrama" || it.sourceName.contains("精品短剧")
         }
-        val isHistoryShortDrama = entry is DetailEntry.History && (entry.source == "hongguo" || entry.source == "shortdrama")
+        val isHistoryShortDrama = entry is DetailEntry.History && isShortDramaSourceKey(entry.source)
         val isShortDrama = isHistoryShortDrama || dramaSourceFromSearch != null
 
         if (isShortDrama) {
@@ -286,9 +297,10 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                         val byTitle = SourceFilter.titlesLookSame(vodName, historyEntry.title)
                         val bySearchTitle = historyEntry.searchTitle.isNotBlank() &&
                             SourceFilter.titlesLookSame(vodName, historyEntry.searchTitle)
-                        val credible = localDetail != null &&
-                            !localDetail.isStrictShortDramaSource &&
-                            (byTitle || bySearchTitle)
+                        val credible = localDetail != null && (byTitle || bySearchTitle)
+                        if (credible && localDetail != null && localDetail.isStrictShortDramaSource) {
+                            historyIsShortDrama = true
+                        }
                         if (localDetail != null && !credible) {
                             Log.w(
                                 "DetailAnchor",
@@ -405,7 +417,7 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
                 SearchService.eventFlow
                     .onSubscription {
                         scope.launch(Dispatchers.IO) {
-                            SearchService.startSearch(query, includeShortDrama = false)
+                            SearchService.startSearch(query, includeShortDrama = isShortDramaEntry)
                         }
                     }
                     .collect { event ->
@@ -471,19 +483,24 @@ fun DetailScreen(entry: DetailEntry, onBack: () -> Unit, onGoToSearch: (String) 
     //    组未识别到之前展示空（此时仍在加载页，不暴露会「广→窄」收缩的全集，避免跳变）；
     //    搜索结束仍未识别到组，则回退展示全部命中结果。
     //    必须严格过滤标题，杜绝与当前剧目无关的异质源混入（如扫黑风暴混入龙餐馆）
-    LaunchedEffect(rawResults, state.sourcesComplete, entry, anchorDoubanId) {
+    LaunchedEffect(rawResults, state.sourcesComplete, entry, anchorDoubanId, historyIsShortDrama) {
         val displayed = when (entry) {
             is DetailEntry.History -> {
-                val entryKey = "${entry.source}+${entry.id}"
-                val entrySearchTitle = entry.searchTitle
-                rawResults.filter {
-                    if (it.isStrictShortDramaSource) return@filter false
-                    val looksLikeEntry = SourceFilter.titlesLookSame(it.title, entry.title) ||
-                        (entrySearchTitle.isNotBlank() &&
-                            SourceFilter.titlesLookSame(it.title, entrySearchTitle))
-                    (sourceKey(it) == entryKey && looksLikeEntry) ||
-                        SourceFilter.matchesHistory(it, entry.title, entry.year, anchorDoubanId)
-                }.sortedByDescending { sourceKey(it) == entryKey }
+                if (historyIsShortDrama && isShortDramaSourceKey(entry.source)) {
+                    // 首页热门短剧 / 历史里的红果短剧：直接保留红果直解源，不可被常规短剧隔离过滤
+                    rawResults
+                } else {
+                    val entryKey = "${entry.source}+${entry.id}"
+                    val entrySearchTitle = entry.searchTitle
+                    rawResults.filter {
+                        if (!historyIsShortDrama && it.isStrictShortDramaSource) return@filter false
+                        val looksLikeEntry = SourceFilter.titlesLookSame(it.title, entry.title) ||
+                            (entrySearchTitle.isNotBlank() &&
+                                SourceFilter.titlesLookSame(it.title, entrySearchTitle))
+                        (sourceKey(it) == entryKey && looksLikeEntry) ||
+                            SourceFilter.matchesHistory(it, entry.title, entry.year, anchorDoubanId)
+                    }.sortedByDescending { sourceKey(it) == entryKey }
+                }
             }
             is DetailEntry.SearchAggregate -> rawResults
             else -> rawResults.filter { accept(it) }
