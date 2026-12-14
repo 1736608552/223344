@@ -1,5 +1,28 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.48 (2026-12-14)
+
+### 1. DoH 防污染功能双端对齐（各取所长）
+
+- **手机端补齐 TV 端熔断与多 IP 容错 + 原生图片通道**：
+  - 抽离纯 Dart 内核 `lib/services/doh_core.dart`（1.5s 快速 bootstrap 超时 + **60 秒失败熔断** + 返回全部 IPv4 列表 + 5 分钟缓存）；
+  - `lib/main.dart` 的全局 `HttpOverrides` 按序尝试多 IP 建连（保留域名做 TLS SNI），全部失败再回退系统域名直连；
+  - 新增 `android/.../MobileDohDns.kt`，让 Android 原生图片通道 `ImageHttpChannel` 实时读取 Flutter DoH 配置。
+- **TV 端补齐手机端全链路覆盖**：
+  - 保留 TV 端 `DohDns` 默认关闭、1.5s 超时、60 秒熔断与多 IP 策略；
+  - 在 `MediaHttp.kt` 提供统一衍生客户端/GET 入口，将 Coil 图片（`SeleneApplication`）、`MasterPlaylist`、`FastStreamProxy`（代理回源）、`ApiService`、`AuthHelper`、`SubscriptionService`、`LiveService`、`DoubanService`、`TmdbService`、`BangumiService`、`IntroSkipService` 全部接入 `DohDns` 并复用连接池。
+
+### 2. 剧集 / 电影 / 动漫 / 综艺搜源严禁混入短剧源（双端零误杀）
+
+- **精确口径（吸取 `v2.9.41` 教训，不看 `class`/`classType` 题材串、不做站点名宽匹配）**：
+  - 仅匹配 `hongguo` / `shortdrama` / `__shortdrama__` / `duanju` 标识、独立短剧专源名，以及 `typeName` 等于或结尾为 `短剧`（如 `短剧`、`微短剧`、`爽文短剧`）的栏目条目。
+- **TV 端隔离**：
+  - 常规影视详情页调用 `SearchService.startSearch(query, includeShortDrama = false)`，不触发红果短剧请求并跳过短剧专源；
+  - `DetailScreen`、`DetailSourceResolver` 投票池与 `SearchResult.generateAggregateKey()` 全链路剔除/分拆短剧源（全部搜索页与短剧专区不受影响）。
+- **手机端隔离**：
+  - 新增 `lib/utils/short_drama_filter.dart`，常规影视进入 `PlayerScreen._loadSources` 时在批次接收、直连 `SearchService.searchStream` 与 `SearchResultRanker.pickPlayableSources` 全部剔除短剧源；
+  - `AggregatedSearchResult` 与 `SearchResultAggGrid` 将同名 CMS 短剧拆成独立 `#sd` 卡片，不混入普通影视聚合卡。
+
 ## v2.9.47 (2026-12-13)
 
 ### PC / iOS 短剧零可用：V5 签名只有 Kotlin 实现，Dart 侧停在旧信封
