@@ -233,3 +233,35 @@ jobs:
             fi
           done
           exit $fail
+
+  android-kotlin:
+    name: android-kotlin-compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android SDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;34.0.0"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.8'
+          channel: 'stable'
+          cache: true
+
+      - run: flutter pub get
+
+      - name: Compile Android Kotlin & Debug APK (arm64)
+        run: flutter build apk --debug --target-platform android-arm64

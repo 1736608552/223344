@@ -66,55 +66,57 @@ class MobileDohDns(context: Context?) : Dns {
          * 避免对直连流畅的域名增加额外握手延迟，同时兜底被系统屏蔽的统计/注册域名。
          */
         val fallbackDns: Dns by lazy {
-            Dns { hostname ->
-                if (hostname == "localhost" ||
-                    hostname == "127.0.0.1" ||
-                    hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) ||
-                    hostname.contains(":")
-                ) {
-                    return@Dns Dns.SYSTEM.lookup(hostname)
-                }
-
-                var sysErr: Throwable? = null
-                val sysAddrs = try {
-                    Dns.SYSTEM.lookup(hostname).filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
-                } catch (t: Throwable) {
-                    sysErr = t
-                    emptyList()
-                }
-                if (sysAddrs.isNotEmpty()) {
-                    return@Dns sysAddrs
-                }
-
-                val now = System.currentTimeMillis()
-                val primary = readStaticProviderId()
-                val cacheKey = "$primary:$hostname"
-                fallbackCache[cacheKey]?.let { entry ->
-                    if (now < entry.expireAtMs && entry.addresses.isNotEmpty()) {
-                        return@Dns entry.addresses
+            object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    if (hostname == "localhost" ||
+                        hostname == "127.0.0.1" ||
+                        hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) ||
+                        hostname.contains(":")
+                    ) {
+                        return Dns.SYSTEM.lookup(hostname)
                     }
-                }
-                if (now >= fallbackCoolDownUntilMs) {
-                    val primaryEp = ENDPOINTS[primary] ?: ENDPOINTS.getValue("ali")
-                    val endpoints = listOf(primaryEp, ENDPOINTS.getValue("ali"), ENDPOINTS.getValue("dnspod")).distinct()
-                    for (ep in endpoints) {
-                        val resolved = runCatching { queryDohStatic(ep, hostname) }
-                            .getOrNull()
-                            ?.filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
-                            .orEmpty()
-                        if (resolved.isNotEmpty()) {
-                            fallbackCache[cacheKey] = CacheEntry(resolved, now + CACHE_TTL_MS)
-                            fallbackCoolDownUntilMs = 0L
-                            return@Dns resolved
+
+                    var sysErr: Throwable? = null
+                    val sysAddrs = try {
+                        Dns.SYSTEM.lookup(hostname).filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                    } catch (t: Throwable) {
+                        sysErr = t
+                        emptyList()
+                    }
+                    if (sysAddrs.isNotEmpty()) {
+                        return sysAddrs
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val primary = readStaticProviderId()
+                    val cacheKey = "$primary:$hostname"
+                    fallbackCache[cacheKey]?.let { entry ->
+                        if (now < entry.expireAtMs && entry.addresses.isNotEmpty()) {
+                            return entry.addresses
                         }
                     }
-                    fallbackCoolDownUntilMs = System.currentTimeMillis() + COOL_DOWN_MS
-                }
+                    if (now >= fallbackCoolDownUntilMs) {
+                        val primaryEp = ENDPOINTS[primary] ?: ENDPOINTS.getValue("ali")
+                        val endpoints = listOf(primaryEp, ENDPOINTS.getValue("ali"), ENDPOINTS.getValue("dnspod")).distinct()
+                        for (ep in endpoints) {
+                            val resolved = runCatching { queryDohStatic(ep, hostname) }
+                                .getOrNull()
+                                ?.filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                                .orEmpty()
+                            if (resolved.isNotEmpty()) {
+                                fallbackCache[cacheKey] = CacheEntry(resolved, now + CACHE_TTL_MS)
+                                fallbackCoolDownUntilMs = 0L
+                                return resolved
+                            }
+                        }
+                        fallbackCoolDownUntilMs = System.currentTimeMillis() + COOL_DOWN_MS
+                    }
 
-                throw (sysErr as? UnknownHostException
-                    ?: UnknownHostException("Unable to resolve host \"$hostname\"").apply {
-                        if (sysErr != null) initCause(sysErr)
-                    })
+                    throw (sysErr as? UnknownHostException
+                        ?: UnknownHostException("Unable to resolve host \"$hostname\"").apply {
+                            if (sysErr != null) initCause(sysErr)
+                        })
+                }
             }
         }
 

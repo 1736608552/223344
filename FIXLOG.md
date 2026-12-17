@@ -1,5 +1,14 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.51 (2026-12-17)
+
+### 修复：`MobileDohDns.fallbackDns` Kotlin 语法在 Android 端编译报错，并补齐 `verify.yml` 手机端 Kotlin 编译门禁
+
+- **根因**：`v2.9.50` 为手机端 `HongguoStreamResolver` / `ContentRepository` 对称接入 `MobileDohDns.fallbackDns` 时，对 `okhttp3.Dns` 使用了 SAM lambda 写法 `Dns { hostname -> ... }`，而项目所用 OkHttp 版本的 `Dns` 为 Kotlin 普通 `interface`（非 `fun interface`），导致 `android` 打包报 `Interface 'interface Dns : Any' does not have constructors`；同时 `.github/workflows/verify.yml` 仅检查 `dart-analyze` 与 TV 端 Kotlin 编译，未覆盖 `android/` Kotlin，未能提前拦截。
+- **修复**：
+  - 将 [`MobileDohDns.kt`](android/app/src/main/kotlin/com/example/lunatv/MobileDohDns.kt) 的 `fallbackDns` 改为匿名对象 `object : Dns { override fun lookup(hostname: String): List<InetAddress> { ... } }`；
+  - 在 `.github/workflows/verify.yml` 新增 `android-kotlin` 检查任务（`flutter build apk --debug --target-platform android-arm64`），后续 `verify/**` 分支将同时拦截 TV 与手机端 Kotlin 编译错误。
+
 ## v2.9.50 (2026-12-17)
 
 ### 修复：同一网络下手机端流畅而车机/TV 端红果短剧设备注册失败与取流全通道 `len=0`
