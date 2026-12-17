@@ -1,24 +1,15 @@
-# 交付总结（Finish Report）
+# Finish Summary: v2.9.50
 
-## 修改概览
+## 根因总结（同 Wi-Fi 手机流畅而车机/TV 报错无法播放）
+1. **TV/车机端缺少官方原生加密注册（`nativeRegister`）与一致身份参数**：车机日志显示先走 `single_registered` 返 `code=200 len=0`，随后退回无风控背书的虚拟 `did=2284945933663204`，导致四大取流通道全部空包（`RESOLVE_EMPTY`）。手机端自 `v2.7.90` 起已优先走带 `X-Gorgon`/`X-Argus`/`tt-data` 签名的 `nativeRegister` 且共享同一组 `cdid/openudid/clientudid`。
+2. **车机系统 DNS 拦截 `log.snssdk.com`（`elapsed=1ms`）**：日志明确报 `Unable to resolve host "log.snssdk.com": No address associated with hostname`。而红果原生链路 `HongguoStreamResolver.client` 与 `ContentRepository.defaultHttp` 未挂载 DoH 回落，且加密注册仅试 `log.snssdk.com` 单域名，未轮询 `log5-applog-lq.fqnovel.com` / `log5-applog-lf.fqnovel.com`。
+3. **TV 端 V5 通道参数与恢复通道遗漏**：`executeMobileV5VideoModel` 漏传 `manifest_version_code`，且未对齐手机端的 `sinfonlineb/a` 双节点与 `recoverVideoTabV5`。
 
-1. **DoH 功能双端对齐（各取好处）**
-   - **手机端补齐 TV 端容错能力 + 原生图片通道**：
-     - 1.5s 快速 DoH 请求超时 + **60 秒失败熔断** + **多 IP 返回依次建连** + 5 分钟缓存。
-     - Android 原生 `ImageHttpChannel` 接入 `MobileDohDns`，实时读取 Flutter SharedPreferences 配置，覆盖手机端原生图片请求。
-   - **TV 端补齐手机端全链路覆盖**：
-     - 保留 TV 端 `DohDns` 默认关闭（避免裸网开箱增加开销）、1.5s 超时、60 秒熔断与多 IP 特性。
-     - 将 Coil 图片（`SeleneApplication`）、`MasterPlaylist`、`FastStreamProxy`（代理回源）、`ApiService`、`AuthHelper`、`SubscriptionService`、`LiveService`、`DoubanService`、`TmdbService`、`BangumiService`、`IntroSkipService` 全部统一至 `MediaHttp`（挂载 `DohDns` 并复用连接池），仅红果短剧原直连链保持独立不变。
+## 交付改动
+- TV/车机端补齐 `nativeRegister`、`REGISTER_HOSTS` 轮询、`cdid/openudid/clientudid` 一致透传、`DohDns.fallbackDns`、`manifest_version_code`、`sinfonlineb/a` 双节点及 `recoverVideoTabV5`；
+- 手机端同步 `MobileDohDns.fallbackDns` 挂载与 `nativeRegister` 多注册主机轮询；
+- 补充 `FallbackDohDnsTest`（5 用例）与 `DeviceRegisterContractTest`（2 用例）并纳入 `verify.yml` 门禁。
 
-2. **剧集/电影/动漫/综艺搜源严禁混入短剧源（双端零误杀）**
-   - 严格区分「短剧源/短剧栏目」与「综合站普通影视」（绝不检 `class`/`classType` 题材标签，绝不用 `name.contains("短剧")` 误杀综合影视站，吸取 `v2.9.41` 教训）。
-   - **TV 端**：常规影视详情页调用 `SearchService.startSearch(query, includeShortDrama = false)`，彻底停止额外触发红果短剧搜索并跳过短剧专源；`DetailScreen`、`DetailSourceResolver` 与 `SearchService` 过滤掉红果与 CMS 短剧分类条目（`typeName` 为短剧或以短剧结尾）；搜索页的独立短剧卡片与短剧专区不受影响。
-   - **手机端**：常规影视进入 `PlayerScreen._loadSources` 时，前置过滤、直连 `SearchService.searchStream(..., excludeShortDrama: true)` 与 `SearchResultRanker.pickPlayableSources(..., excludeShortDrama: true)` 全链路剔除短剧源；`AggregatedSearchResult` 与 `SearchResultAggGrid` 将同名 CMS 短剧拆成独立 `#sd` 卡片，避免混入常规影视卡片。
-
-## 自检与验证清单
-
-- [x] `python3 .git/hooks/pre-commit`：词法 AST 闭合审查 100% 通过
-- [x] `python3 tool/tv_api_level_probe.py --self-test`：12/12 通过；`--verbose`：174 个文件 0 处 API 24+ 违规
-- [x] 30 个变更/新增 Dart 与 Kotlin 文件括号平衡校验全部通过
-- [x] 回归测试已编写并接入 `.github/workflows/verify.yml`
-- [ ] 待远端 CI / 完整 SDK 环境实跑：`flutter analyze`、`dart run tool/doh_and_shortdrama_probe.dart`、`:app:compileStandardTvReleaseKotlin` / `:app:compileHisenseTvReleaseKotlin` 与 `ShortDramaIsolationTest`（本机无 Flutter/JDK/Android SDK，且 `origin` 所存凭证返回 401 暂未推送）
+## 代码审查与安全自检（Blocker / Major / Minor / Nit）
+- Blocker / Major：0。无硬编码凭证、无越界反射、无 API 24+ 违规调用；`FallbackDohDns` 对 `localhost`/`127.0.0.1`/IPv4/IPv6 直接走系统 DNS，并过滤 `0.0.0.0`/`127.0.0.1` 屏蔽地址，带 5 分钟缓存与 60 秒熔断避免死循环。
+- Minor / Nit：0。

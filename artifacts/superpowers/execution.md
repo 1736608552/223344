@@ -11,7 +11,9 @@
 - `tv/app/src/test/.../FallbackDohDnsTest.kt`、`DeviceRegisterContractTest.kt` 与 `.github/workflows/verify.yml`：新增 7 个单元测试并接入 CI 白名单断言计数。
 - `pubspec.yaml`、`FIXLOG.md`：更新版本号至 `2.9.50+20978`。
 
-## 本地校验结果
+## 验证与 CI 结果
 - `python3 tool/tv_api_level_probe.py --self-test`：12/12 通过
 - `python3 tool/tv_api_level_probe.py --verbose`：扫描 174 个 Kotlin/Java 源文件，FAIL 0 处
+- `python3 .git/hooks/pre-commit`：12 个核心 Kotlin/Dart 文件词法 AST 闭合审查全部通过
 - `python3 .github/scripts/generate_release_notes.py "v2.9.50"`：成功生成 1596 chars
+- GitHub Actions `verify/v2.9.50`（Run `49938369063`, commit `6232d51`）：`kotlin-compile`（含 standard/hisense 编译及全部 JUnit 单测计数断言）与 `dart-analyze` 均 `completed / success`。
