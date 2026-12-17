@@ -1,5 +1,19 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.50 (2026-12-17)
+
+### 修复：同一网络下手机端流畅而车机/TV 端红果短剧设备注册失败与取流全通道 `len=0`
+
+- **根因（通过车机实机报错截图与双端源码比对确认）**：
+  1. **TV/车机端缺少原生加密注册（`nativeRegister`）且身份参数未对齐**：手机端优先走 `DeviceRegister.nativeRegister`（`tt-data` 加密体 + `X-Gorgon` / `X-Argus` 风控签名背书），且将同一组 `cdid/openudid/clientudid` 透传至注册与播放请求；而 TV/车机端此前遗漏该同步，仍先请求明文 `registerSingleRegistered`，在无签名背书或风控拒签返回 `code=200 len=0` 后降级到内置虚拟设备 `did`，导致四大取流通道全部返回空响应（`RESOLVE_EMPTY`）。
+  2. **`log.snssdk.com` 在车机/TV 系统 DNS 被屏蔽（`elapsed=1ms`）且红果客户端未挂载 DoH 回落**：车机系统/路由 DNS 拦截 `log.snssdk.com` 抛出 `UnknownHostException`，而红果原生客户端（`HongguoStreamResolver.client` 与 `ContentRepository.defaultHttp`）仅使用 `Dns.SYSTEM`，同时注册与 `mobile_v5` 仅单域名尝试，未触发 `fqnovel.com` 备用域名与 DoH 救援。
+  3. **`mobile_v5` 签名参数与备用主机差异**：TV 端 `executeMobileV5VideoModel` 遗漏签名所需的 `manifest_version_code` 字段，且未轮询 `sinfonlineb`/`sinfonlinea` 双节点与 `recoverVideoTabV5`。
+- **修复**：
+  - **TV/车机端**：
+    - `DohDns.kt` 新增纯 JVM 可测 `FallbackDohDns` 并暴露 `DohDns.fallbackDns`（系统 DNS 优先零额外延迟；仅当系统 DNS 异常、空解析或命中 `0.0.0.0`/`127.0.0.1` 屏蔽地址时自动经当前节点 -> `ALI` -> `DNSPOD` DoH 救援，全局 DoH 开启时优先走 DoH）；
+    - `DeviceRegister.kt` / `PlaybackDeviceSession.kt` / `VendorConstants.kt` / `HongguoStreamResolver.kt` / `ContentRepository.kt` 完整对齐手机端 `nativeRegister`、共享 `cdid/openudid/clientudid`、`REGISTER_HOSTS` 多域名轮询、`manifest_version_code`、`sinfonlineb/a` 双节点、`recoverVideoTabV5` 与 `DohDns.fallbackDns` 挂载。
+  - **手机端（对称加固）**：`MobileDohDns.kt` 补充 `fallbackDns` 并挂载至 `HongguoStreamResolver.client` 与 `ContentRepository.defaultHttp`，`DeviceRegister.nativeRegister` 补齐 `REGISTER_HOSTS` 多域名轮询，确保遇到同样屏蔽 `log.snssdk.com` 的网络环境时也能自动救援。
+
 ## v2.9.49 (2026-12-14)
 
 ### 修复：首页「热门短剧」与「历史记录」短剧源被常规隔离误过滤（显示没有找到可用的播放源）

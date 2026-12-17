@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.InetAddress
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -64,9 +65,19 @@ object DohDns : Dns {
             .build()
     }
 
+    val fallbackDns: Dns by lazy {
+        FallbackDohDns(
+            systemLookup = { host -> Dns.SYSTEM.lookup(host) },
+            dohLookup = { provider, host -> queryDoh(provider, host) },
+            isGlobalDohEnabled = { AppDataService.isDohEnabled() },
+            preferredProvider = { DohProvider.fromId(AppDataService.getDohProvider()) },
+        )
+    }
+
     fun clearCache() {
         cache.clear()
         coolDownUntilMs = 0L
+        (fallbackDns as? FallbackDohDns)?.clearCache()
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
@@ -136,5 +147,106 @@ object DohDns : Dns {
             }
             return result
         }
+    }
+}
+
+/**
+ * 异常回落 DoH 解析器（纯 JVM 可测，供红果短剧等原生接口链路使用）：
+ * - 当全局 DoH 开启时，优先走 DoH，失败回退系统 DNS；
+ * - 当全局 DoH 关闭时，优先走系统 DNS（零额外开销）；仅当系统 DNS 抛异常、返回空或命中 0.0.0.0/127.0.0.1 屏蔽地址时，
+ *   自动触发 DoH 救援（优先使用当前配置节点，依次回落 ALI -> DNSPOD），并带 5 分钟缓存与 60 秒熔断。
+ */
+internal class FallbackDohDns(
+    private val systemLookup: (String) -> List<InetAddress>,
+    private val dohLookup: (DohProvider, String) -> List<InetAddress>,
+    private val isGlobalDohEnabled: () -> Boolean,
+    private val preferredProvider: () -> DohProvider,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) : Dns {
+    private data class CacheEntry(
+        val addresses: List<InetAddress>,
+        val expireAtMs: Long,
+    )
+
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
+
+    @Volatile
+    private var coolDownUntilMs = 0L
+
+    fun clearCache() {
+        cache.clear()
+        coolDownUntilMs = 0L
+    }
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (isLiteralOrLocal(hostname)) {
+            return systemLookup(hostname)
+        }
+        val primary = preferredProvider()
+        if (isGlobalDohEnabled()) {
+            val doh = tryDohWithFailover(primary, hostname)
+            if (doh.isNotEmpty()) return doh
+            return systemLookup(hostname)
+        }
+
+        var systemError: Throwable? = null
+        val systemAddrs = try {
+            systemLookup(hostname).filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+        } catch (t: Throwable) {
+            systemError = t
+            emptyList()
+        }
+        if (systemAddrs.isNotEmpty()) {
+            return systemAddrs
+        }
+
+        val rescued = tryDohWithFailover(primary, hostname)
+        if (rescued.isNotEmpty()) {
+            return rescued
+        }
+
+        throw (systemError as? UnknownHostException
+            ?: UnknownHostException("Unable to resolve host \"$hostname\"").apply {
+                if (systemError != null) initCause(systemError)
+            })
+    }
+
+    private fun tryDohWithFailover(primary: DohProvider, hostname: String): List<InetAddress> {
+        val now = nowMs()
+        val cacheKey = "${primary.id}:$hostname"
+        cache[cacheKey]?.let { entry ->
+            if (now < entry.expireAtMs && entry.addresses.isNotEmpty()) {
+                return entry.addresses
+            }
+        }
+        if (now < coolDownUntilMs) {
+            return emptyList()
+        }
+        val candidates = listOf(primary, DohProvider.ALI, DohProvider.DNSPOD).distinct()
+        for (provider in candidates) {
+            val resolved = runCatching { dohLookup(provider, hostname) }
+                .getOrNull()
+                ?.filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                .orEmpty()
+            if (resolved.isNotEmpty()) {
+                cache[cacheKey] = CacheEntry(resolved, now + CACHE_TTL_MS)
+                coolDownUntilMs = 0L
+                return resolved
+            }
+        }
+        coolDownUntilMs = nowMs() + COOL_DOWN_MS
+        return emptyList()
+    }
+
+    private fun isLiteralOrLocal(hostname: String): Boolean {
+        return hostname == "localhost" ||
+            hostname == "127.0.0.1" ||
+            hostname.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) ||
+            hostname.contains(":")
+    }
+
+    companion object {
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val COOL_DOWN_MS = 60_000L
     }
 }

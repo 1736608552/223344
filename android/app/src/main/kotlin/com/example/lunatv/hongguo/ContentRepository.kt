@@ -7,6 +7,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import org.json.JSONObject
 import org.json.JSONArray
+import org.moontechlab.lunatv.MobileDohDns
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -290,6 +291,7 @@ open class ContentRepository(
 
     companion object {
         val defaultHttp: OkHttpClient = OkHttpClient.Builder()
+            .dns(MobileDohDns.fallbackDns)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .writeTimeout(8, TimeUnit.SECONDS)

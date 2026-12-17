@@ -398,51 +398,53 @@ object DeviceRegister {
             "X-Gorgon" to Signer().gorgon(queryStr, body, ts, (Math.random() * 65536).toInt()),
         )
 
-        val startTime = System.currentTimeMillis()
-        HongguoDiagnostic.log("INFO", "device_register", "START", "发起原生加密注册 HOST=$HOST")
-        return try {
-            val req = Request.Builder()
-                .url("$HOST$PATH?$queryStr")
-                .apply { headers.forEach { (k, v) -> header(k, v) } }
-                .post(body.toRequestBody("application/octet-stream;tt-data=a".toMediaType()))
-                .build()
-            val registered = RequestScope.execute(http.newCall(req)) { resp ->
-                val code = resp.code
-                val raw = resp.body?.bytes() ?: ByteArray(0)
-                val elapsed = System.currentTimeMillis() - startTime
-                val plain = if (raw.size > 6 && raw.copyOf(6).contentEquals(MAGIC)) ttDecrypt(raw) else raw
-                val text = plain?.toString(Charsets.UTF_8).orEmpty()
-                val parsed = if (resp.isSuccessful && text.isNotBlank()) parse(text, resp.headers("Set-Cookie")) else null
-                if (parsed != null) {
-                    HongguoDiagnostic.log(
-                        "INFO", "device_register", "DEVICE_REGISTER_NATIVE_OK",
-                        "原生加密注册成功 did=${parsed.deviceId} iid=${parsed.installId}",
-                        mapOf("code" to code, "bytes" to raw.size, "elapsed" to "${elapsed}ms")
-                    )
-                } else {
-                    HongguoDiagnostic.log(
-                        "WARN", "device_register", "DEVICE_REGISTER_NATIVE_FAIL",
-                        "原生加密注册未返回有效身份: code=$code bytes=${raw.size} 详情: ${text.take(120)}",
-                        mapOf("code" to code, "bytes" to raw.size, "elapsed" to "${elapsed}ms")
-                    )
+        for (host in REGISTER_HOSTS) {
+            val startTime = System.currentTimeMillis()
+            HongguoDiagnostic.log("INFO", "device_register", "START", "发起原生加密注册 HOST=$host")
+            try {
+                val req = Request.Builder()
+                    .url("$host$PATH?$queryStr")
+                    .apply { headers.forEach { (k, v) -> header(k, v) } }
+                    .post(body.toRequestBody("application/octet-stream;tt-data=a".toMediaType()))
+                    .build()
+                val registered = RequestScope.execute(http.newCall(req)) { resp ->
+                    val code = resp.code
+                    val raw = resp.body?.bytes() ?: ByteArray(0)
+                    val elapsed = System.currentTimeMillis() - startTime
+                    val plain = if (raw.size > 6 && raw.copyOf(6).contentEquals(MAGIC)) ttDecrypt(raw) else raw
+                    val text = plain?.toString(Charsets.UTF_8).orEmpty()
+                    val parsed = if (resp.isSuccessful && text.isNotBlank()) parse(text, resp.headers("Set-Cookie")) else null
+                    if (parsed != null) {
+                        HongguoDiagnostic.log(
+                            "INFO", "device_register", "DEVICE_REGISTER_NATIVE_OK",
+                            "原生加密注册成功 HOST=$host did=${parsed.deviceId} iid=${parsed.installId}",
+                            mapOf("code" to code, "bytes" to raw.size, "elapsed" to "${elapsed}ms")
+                        )
+                    } else {
+                        HongguoDiagnostic.log(
+                            "WARN", "device_register", "DEVICE_REGISTER_NATIVE_FAIL",
+                            "原生加密注册未返回有效身份(HOST=$host): code=$code bytes=${raw.size} 详情: ${text.take(120)}",
+                            mapOf("code" to code, "bytes" to raw.size, "elapsed" to "${elapsed}ms")
+                        )
+                    }
+                    parsed
                 }
-                parsed
-            }
-            if (registered != null) {
-                HongguoDiagnostic.updateReport(
-                    stage = "device_register",
-                    code = "DEVICE_REGISTER_OK",
-                    summary = "原生加密身份注册正常 (did=${registered.deviceId})"
+                if (registered != null) {
+                    HongguoDiagnostic.updateReport(
+                        stage = "device_register",
+                        code = "DEVICE_REGISTER_OK",
+                        summary = "原生加密身份注册正常 (did=${registered.deviceId})"
+                    )
+                    return registered
+                }
+            } catch (e: Exception) {
+                HongguoDiagnostic.log(
+                    "WARN", "device_register", "DEVICE_REGISTER_NATIVE_ERR",
+                    "原生加密注册异常(HOST=$host): ${e.message}"
                 )
             }
-            registered
-        } catch (e: Exception) {
-            HongguoDiagnostic.log(
-                "WARN", "device_register", "DEVICE_REGISTER_NATIVE_ERR",
-                "原生加密注册异常: ${e.message}"
-            )
-            null
         }
+        return null
     }
 
     private fun encodeQuery(map: Map<String, String>): String =

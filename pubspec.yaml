@@ -1,7 +1,7 @@
 name: luna_tv
 description: "LunaTV-inspired Flutter client"
 publish_to: 'none'
-version: 2.9.49+20977
+version: 2.9.50+20978
 
 environment:
   sdk: ">=3.5.0 <4.0.0"

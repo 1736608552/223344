@@ -6,11 +6,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import org.moontechlab.selenetv.service.DohDns
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 object HongguoStreamResolver {
     val client = OkHttpClient.Builder()
+        .dns(DohDns.fallbackDns)
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)
@@ -762,6 +764,7 @@ object HongguoStreamResolver {
                 "app_name" to "novelread",
                 "version_code" to VendorConstants.mobileV5VersionCode,
                 "version_name" to VendorConstants.mobileV5VersionName,
+                "manifest_version_code" to VendorConstants.mobileV5VersionCode,
                 "channel" to VendorConstants.mobileV5Channel,
                 "device_platform" to "android",
                 "device_type" to VendorConstants.mobileV5DeviceType,
@@ -772,65 +775,149 @@ object HongguoStreamResolver {
                 "device_id" to deviceId,
             )
 
-            try {
-                val signed = signer.signPlaybackV5(ep, v5Params, gzipPayload)
-                val reqBuilder = Request.Builder()
-                    .url(signed.url)
-                    .post(gzipPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                for ((k, v) in signed.headers) {
-                    reqBuilder.header(k, v)
-                }
-                reqBuilder.header("User-Agent", VendorConstants.mobileV5Ua)
-                reqBuilder.header("Accept", "application/json")
-                reqBuilder.header("Content-Type", "application/json; charset=utf-8")
-                reqBuilder.header("Content-Encoding", "gzip")
+            var sawEmpty200 = false
+            for (endpoint in listOf(ep, VendorConstants.ALTERNATE_V5_ENDPOINT).distinct()) {
+                try {
+                    val signed = signer.signPlaybackV5(endpoint, v5Params, gzipPayload)
+                    val reqBuilder = Request.Builder()
+                        .url(signed.url)
+                        .post(gzipPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    for ((k, v) in signed.headers) {
+                        reqBuilder.header(k, v)
+                    }
+                    reqBuilder.header("User-Agent", VendorConstants.mobileV5Ua)
+                    reqBuilder.header("Accept", "application/json")
+                    reqBuilder.header("Content-Type", "application/json; charset=utf-8")
+                    reqBuilder.header("Content-Encoding", "gzip")
 
-                val resp = client.newCall(reqBuilder.build()).execute()
-                val statusCode = resp.code
-                val body = resp.body?.string().orEmpty()
-                HongguoDiagnostic.log(
-                    if (statusCode == 200 && body.isNotBlank()) "INFO" else "WARN",
-                    "stream_resolver",
-                    "MOBILE_V5_RESP",
-                    "mobile_v5 响应: code=$statusCode len=${body.length} preview=${body.take(80)}"
-                )
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val root = JSONObject(body)
-                    val code = root.optInt("Code", root.optInt("code", -1))
-                    if (code == 0) {
-                        val data = root.optJSONObject("data")
-                        val entries = data?.optJSONObject("1004") ?: data
-                        val entry = entries?.optJSONObject(vid)
-                        val vm = entry?.opt("video_model")
-                        val model = when (vm) {
-                            is JSONObject -> vm
-                            is String -> {
-                                val trimmed = vm.trim()
-                                if (trimmed.startsWith("{")) {
-                                    runCatching { JSONObject(trimmed) }.getOrNull()
-                                } else {
-                                    runCatching { JSONObject(String(decode64(trimmed), Charsets.UTF_8)) }.getOrNull()
+                    val resp = client.newCall(reqBuilder.build()).execute()
+                    val statusCode = resp.code
+                    val body = resp.body?.string().orEmpty()
+                    HongguoDiagnostic.log(
+                        if (statusCode == 200 && body.isNotBlank()) "INFO" else "WARN",
+                        "stream_resolver",
+                        "MOBILE_V5_RESP",
+                        "mobile_v5 响应: ep=${endpoint.substringAfter("://").substringBefore("/")} code=$statusCode len=${body.length} preview=${body.take(80)}"
+                    )
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val root = JSONObject(body)
+                        val code = root.optInt("Code", root.optInt("code", -1))
+                        if (code == 0) {
+                            val data = root.optJSONObject("data")
+                            val entries = data?.optJSONObject("1004") ?: data
+                            val entry = entries?.optJSONObject(vid)
+                            val vm = entry?.opt("video_model")
+                            val model = when (vm) {
+                                is JSONObject -> vm
+                                is String -> {
+                                    val trimmed = vm.trim()
+                                    if (trimmed.startsWith("{")) {
+                                        runCatching { JSONObject(trimmed) }.getOrNull()
+                                    } else {
+                                        runCatching { JSONObject(String(decode64(trimmed), Charsets.UTF_8)) }.getOrNull()
+                                    }
                                 }
+                                else -> null
                             }
-                            else -> null
+                            if (model != null) return model
                         }
-                        if (model != null) return model
                     }
-                }
-                if (attempt == 0 && statusCode == 200 && body.isBlank()) {
-                    val rotated = PlaybackDeviceSession.shared.rotate(client, failedDeviceId = deviceId)
-                    if (rotated.values["device_id"] != deviceId) {
-                        currentProfile = rotated
-                        continue
+                    if (statusCode == 200 && body.isBlank()) {
+                        sawEmpty200 = true
                     }
+                } catch (e: Exception) {
+                    android.util.Log.w("HongguoStreamResolver", "mobile_v5 异常: ${e.message}")
                 }
-                break
-            } catch (e: Exception) {
-                android.util.Log.w("HongguoStreamResolver", "mobile_v5 异常: ${e.message}")
-                break
             }
+            if (sawEmpty200) {
+                val recovered = recoverVideoTabV5(vid, currentProfile)
+                if (recovered != null) return recovered
+            }
+            if (attempt == 0 && sawEmpty200) {
+                val rotated = PlaybackDeviceSession.shared.rotate(client, failedDeviceId = deviceId)
+                if (rotated.values["device_id"] != deviceId) {
+                    currentProfile = rotated
+                    continue
+                }
+            }
+            break
         }
         return null
+    }
+
+    /**
+     * 对齐 aston314/hongguo-tv v0.2.182 recoverVideoTab:
+     * 当 V5 双主机均返回 200 空包时，使用同一已注册身份 + 7.4.3.32 参数 + V5 签名请求 video_tab 恢复。
+     */
+    private fun recoverVideoTabV5(vid: String, profile: PlaybackDeviceSession.Profile): JSONObject? {
+        val deviceId = profile.values["device_id"] ?: return null
+        val installId = profile.values["iid"] ?: profile.values["install_id"] ?: return null
+        val cdid = profile.values["cdid"] ?: VendorConstants.cdid
+        if (deviceId.isBlank() || installId.isBlank() || deviceId == "0" || installId == "0") return null
+
+        val tabParams = linkedMapOf(
+            "aid" to "8662",
+            "app_name" to "novelread",
+            "version_code" to VendorConstants.mobileV5VersionCode,
+            "version_name" to VendorConstants.mobileV5VersionName,
+            "manifest_version_code" to VendorConstants.mobileV5VersionCode,
+            "channel" to VendorConstants.mobileV5Channel,
+            "device_platform" to "android",
+            "device_type" to VendorConstants.mobileV5DeviceType,
+            "os_version" to VendorConstants.mobileV5OsVersion,
+            "update_version_code" to VendorConstants.mobileV5VersionCode,
+            "iid" to installId,
+            "cdid" to cdid,
+            "device_id" to deviceId,
+            "video_id" to vid,
+            "video_id_type" to "0",
+            "device_level" to "1",
+            "need_all_video_definition" to "1",
+            "need_mp4_align" to "0",
+            "use_os_player" to "0",
+            "video_platform" to "1024",
+            "source" to "0",
+            "from_video_id" to "",
+        )
+        return try {
+            val tabUrl = "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/video_model/v1/"
+            val signed = signer.signPlaybackV5VideoTab(tabUrl, tabParams)
+            val reqBuilder = Request.Builder().url(signed.url).get()
+            for ((k, v) in signed.headers) {
+                if (!k.equals("X-SS-STUB", ignoreCase = true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            reqBuilder.header("User-Agent", VendorConstants.MOBILE_V5_RECOVERY_UA)
+            reqBuilder.header("Accept", "application/json; charset=utf-8")
+            reqBuilder.header("Accept-Language", "zh-CN,zh;q=0.9")
+
+            val resp = client.newCall(reqBuilder.build()).execute()
+            val statusCode = resp.code
+            val body = resp.body?.string().orEmpty()
+            HongguoDiagnostic.log(
+                if (statusCode == 200 && body.isNotBlank()) "INFO" else "WARN",
+                "stream_resolver",
+                "MOBILE_V5_TAB_RECOVER",
+                "mobile_v5 video_tab 恢复响应: code=$statusCode len=${body.length} preview=${body.take(80)}"
+            )
+            if (resp.isSuccessful && body.isNotBlank()) {
+                val root = JSONObject(body)
+                val code = root.optInt("Code", root.optInt("code", -1))
+                if (code == 0) {
+                    val model = videoModelFromTabRoot(root, vid)
+                    if (model != null) attachTabExpireAt(root, model)
+                    model
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("HongguoStreamResolver", "recoverVideoTabV5 异常: ${e.message}")
+            null
+        }
     }
 
 

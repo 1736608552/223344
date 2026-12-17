@@ -182,8 +182,8 @@ internal object VendorConstants {
             "channel" to "update_64",
             "aid" to "8662",
             "app_name" to "novelread",
-            "version_code" to "73532",
-            "version_name" to "7.3.5.32",
+            "version_code" to mobileV5VersionCode,
+            "version_name" to mobileV5VersionName,
             "device_platform" to "android",
             "os" to "android",
             "ssmix" to "a",
@@ -192,13 +192,13 @@ internal object VendorConstants {
             "language" to "zh",
             "os_api" to "34",
             "os_version" to "14",
-            "manifest_version_code" to "73532",
+            "manifest_version_code" to mobileV5VersionCode,
             "resolution" to "1080*2400",
             "dpi" to "440",
-            "update_version_code" to "73532",
+            "update_version_code" to mobileV5VersionCode,
             "host_abi" to "arm64-v8a",
             "dragon_device_type" to "phone",
-            "pv_player" to "73532",
+            "pv_player" to mobileV5VersionCode,
             "compliance_status" to "0",
             "need_personal_recommend" to "1",
             "player_so_load" to "1",
@@ -207,7 +207,8 @@ internal object VendorConstants {
     // v2.7.98: 免重装热更新引擎已移除 —— 协议参数/密钥只随 APK 版本更新,
     //   避免线上清单把老版本 APK 的参数改到不兼容 (见 FIXLOG v2.7.98)。
 
-    private const val DEFAULT_V5_ENDPOINT = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1"
+    private const val DEFAULT_V5_ENDPOINT = "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1"
+    const val ALTERNATE_V5_ENDPOINT = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1"
     private const val DEFAULT_V5_MAGIC_HEX = "2d4b4fca49750d433fb5ae2c226dcc56"
     private const val DEFAULT_V5_KEY_HEX = "b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d"
     private const val DEFAULT_V5_SBOX_HEX = "53290fe9e51f316f90f74a7e034d367784ab49237cd0135cdc632c322fd3be0e2624a417ecd9151a7ff64f60730a87f9445ec6ada2f865d22b696c4188f24c0df37b75510b939f6bc2fe6883e68bc8c722181ba0bdb08c9871b50c9a16b46eea8eed20ba4b8a14e0fcf1468dbbef05a93e5a9d7dcf06898635c1fd99f5de287a80c594daaab19b6279fbd75070cb52eb2555c456e39e7839853874e2f0013ac0b64742d8ca10e4b79c955de8b843ce4ed464a6a72ed508091c92e7b3eedd1e1dd12afac321618fa3d65f9167c982f43d66a53c6a1997585b346dbf9672ff37cdbc073b2dae11453304df00815476b2a13fccdb30b957a8acafe127400248591238922563e36406d37a24100b7902a028044e218453c2a399199c9d13dc40c55ba67e502273850ebdc1a2e2188b8f2d9e3cb909b8c46a2a9f4a6dd93007eafa65b7b3a881aa908cc74f0ad76bbbb58617c37012ca05a469fd44e62eecf1e4272ce860c0ae5eadf99b20d8f0234174006f3f110d7657d01645d4eff8f71471cbfe1cb2f52648727bf3c9de55153e031b4d61757db63dbf7782eeafe9018a8891362fb14759ac32bab03b349aeb5a377c5156be4c8dfbe13a684bda39cf836697c894545fe0f2491acea9fc6252f4ff1e0fe72bd2df6e67a7f635e5bcc6d1a5dd951d89960887a18eb40c785cdb1f80ed42299333ab98cdd67f316cd54346585dccd759fb722789b08807cc0fda293f7e5e1819bb0353517020b31d3d00374952bea2c421e862040a9ec892a05b266b7a0d0cc316f483b81af39715657ffe32ad8de0c13077646035236ee5363e5f900e9a7cf850a81cd9960b6df73317226f99eaa6fff15cec34acb98246639b918ab2851466a7cdfc4ad1b52c2ae95a58d3734e47ddd5b7560193f644ef9c408b7dee39b4d6aabf4de761e3252d4c7ba3843187745d55e6a5db05d42b45caed43c0c5d0b64bfa9d94a4a9d8f2f0e1a108dcfd288fd2bc1fc7bd675412138169cb09249875ba3b68cfb11180afae104fc9789571c6dfce02413886796ae21e3c488cc21b9f423a066c2eabf98e2fdeeb5776e4f5d09a515ba58cbbab3e37b09fd4f6d9244df80512e84cd7956be301cf64f1429d58577cc241f3a2c655144f81aaf95a4e108da894b38970561ae9002619fbbac91fa922ed202bfc62cb08e0de2a7f3631435f8b47c8a3c563b4db4071ce74c46da6fa696a9e282d1e825d663b93bfd56c48dce1884bb10fccea063929f746443fd830a4232e53da21a1f2d1bdfebc3a02c10a1b8ad31d04fd616590d272ac737e98eb33af60528716bee78ec0ee8699031177277d9cff32542c67caf5f44591681335ae0e178f3409a7803db83892dde5b9b7f0c750e24aef077badd678a09b850b84ec1597e4963cb5e675df1c0d6fb618496ecd76c35c798325590c2fb27a5e"
@@ -222,7 +223,7 @@ internal object VendorConstants {
     @Volatile var mobileV5OsVersion: String = "12"
     @Volatile var mobileV5License: String = "646637794"
     @Volatile var mobileV5Branch: Int = 12
-    @Volatile var mobileV5DeviceLevel: Int = 3
+    @Volatile var mobileV5DeviceLevel: Int = 1
     @Volatile var playbackV5Magic: ByteArray = hex(DEFAULT_V5_MAGIC_HEX)
     @Volatile var playbackV5Key: ByteArray = hex(DEFAULT_V5_KEY_HEX)
     @Volatile var playbackV5SBox: ByteArray = hex(DEFAULT_V5_SBOX_HEX)

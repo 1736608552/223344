@@ -6,11 +6,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import org.moontechlab.lunatv.MobileDohDns
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 object HongguoStreamResolver {
     val client = OkHttpClient.Builder()
+        .dns(MobileDohDns.fallbackDns)
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.SECONDS)

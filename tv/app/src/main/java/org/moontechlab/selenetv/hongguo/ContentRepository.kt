@@ -7,6 +7,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import org.json.JSONObject
 import org.json.JSONArray
+import org.moontechlab.selenetv.service.DohDns
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -279,11 +280,18 @@ open class ContentRepository(
                 lastError = e
             }
         }
+        val devId = identity.values["device_id"].orEmpty()
+        if (devId.isNotBlank()) {
+            try {
+                playbackSession.rotate(http, failedDeviceId = devId)
+            } catch (_: Exception) {}
+        }
         throw (lastError ?: IOException("播放接口暂时返回空响应，请稍后重试"))
     }
 
     companion object {
         val defaultHttp: OkHttpClient = OkHttpClient.Builder()
+            .dns(DohDns.fallbackDns)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .writeTimeout(8, TimeUnit.SECONDS)
