@@ -49,8 +49,11 @@ const List<String> kHongguoVideoDetailKeys = <String>[
   '_rticket',
 ];
 
-/// 取流（`multi_video_model/*`）的 V5 字段序，直接复用签名器内置表。
-const List<String> kHongguoPlaybackKeys = HongguoSigner.playbackV5QueryKeys;
+/// 取流（`multi_video_model/*`）的 V5 字段序。
+///
+/// 2026-12-06 起与 `video_detail` 一致用 21 项完整表（旧 14 项会被服务端
+/// 重算不匹配回空包）；字段序与 Kotlin `videoDetailKeys` 完全对齐。
+const List<String> kHongguoPlaybackKeys = kHongguoVideoDetailKeys;
 
 /// 单集独立协议 `video_model/v1` 的 V5 字段序（39 项）。
 ///
@@ -106,10 +109,10 @@ class HongguoV5Fingerprint {
 
   static const String versionCode = kMobileV5VersionCode; // 74532
   static const String versionName = kMobileV5VersionName; // 7.4.5.32
-  static const String channel = 'vivo_8662_64';
-  static const String deviceType = 'PGT-AN10';
-  static const String deviceBrand = 'HONOR';
-  static const String osVersion = '12';
+  static const String channel = kMobileV5Channel; // update_64
+  static const String deviceType = kMobileV5DeviceType; // 25053RT47C
+  static const String deviceBrand = 'Redmi';
+  static const String osVersion = kMobileV5OsVersion; // 16
   static const String osApi = '36';
   static const String hostAbi = 'arm64-v8a';
 
@@ -209,10 +212,11 @@ class HongguoV5Signer {
       'device_id': deviceId,
     };
     return _signer.signPlaybackV5Keys(
-      'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/',
+      kMobileV5DetailEndpoint,
       values,
       body,
       kHongguoVideoDetailKeys,
+      realDevice: true,
     );
   }
 
@@ -252,17 +256,30 @@ class HongguoV5Signer {
       'app_name': 'novelread',
       'version_code': HongguoV5Fingerprint.versionCode,
       'version_name': HongguoV5Fingerprint.versionName,
+      'update_version_code': HongguoV5Fingerprint.versionCode,
       'manifest_version_code': HongguoV5Fingerprint.versionCode,
+      'os': 'android',
+      'ssmix': 'a',
       'channel': HongguoV5Fingerprint.channel,
       'device_platform': 'android',
       'device_type': HongguoV5Fingerprint.deviceType,
+      'device_brand': HongguoV5Fingerprint.deviceBrand,
       'os_version': HongguoV5Fingerprint.osVersion,
-      'update_version_code': HongguoV5Fingerprint.versionCode,
+      'os_api': HongguoV5Fingerprint.osApi,
+      'ac': 'wifi',
+      'language': 'zh',
+      'host_abi': HongguoV5Fingerprint.hostAbi,
       'iid': installId,
       'cdid': cdid,
       'device_id': deviceId,
     };
-    return _signer.signPlaybackV5Keys(base, values, body, kHongguoPlaybackKeys);
+    return _signer.signPlaybackV5Keys(
+      base,
+      values,
+      body,
+      kHongguoPlaybackKeys,
+      realDevice: true,
+    );
   }
 
   /// `POST /novel/player/video_model/v1/` —— 单集独立协议兜底。

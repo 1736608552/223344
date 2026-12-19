@@ -15,6 +15,9 @@ import 'package:luna_tv/danmaku/models/danmaku_comment.dart';
 import 'package:luna_tv/danmaku/models/hongguo_danmaku_emojis.dart';
 import 'package:luna_tv/services/diary_service.dart';
 import 'package:luna_tv/services/hongguo_v5_signer.dart';
+import 'package:luna_tv/hongguo/aes.dart' as hgaes;
+import 'package:luna_tv/hongguo/bytes.dart' as hgbytes;
+import 'package:luna_tv/hongguo/vendor_constants.dart' as hgc;
 
 /// 短剧播放计划与CENC解密包模型 (100%对齐红果鉴)
 class DuanjuPlaybackPlan {
@@ -1585,9 +1588,7 @@ class DuanjuCoreBridge {
         return appPlan;
       } else {
         DiaryService.add('[短剧] 通道2 官方App预加载接口返回空');
-        if (!Platform.isAndroid) {
-          resetDeviceSessionStatic();
-        }
+        await _rotateHongguoIdentity();
       }
     }
 
@@ -1710,9 +1711,12 @@ class DuanjuCoreBridge {
     final cleanId = cleanSeriesId(seriesId);
     if (!RegExp(r'^\d{1,32}$').hasMatch(cleanId)) return [];
 
-    final (devId, iid) = await _getHongguoDeviceIdentityAsync();
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 3; attempt++) {
       try {
+        if (attempt > 0) {
+          await _rotateHongguoIdentity();
+        }
+        final (devId, iid) = await _getHongguoDeviceIdentityAsync();
         final payloadMap = {
           'series_id': cleanId,
           'biz_param': {
@@ -1743,7 +1747,7 @@ class DuanjuCoreBridge {
           Uri.parse(signed.url),
           headers: {
             ...signed.headers,
-            'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
+            'User-Agent': hgc.kMobileV5Ua,
             'Accept': 'application/json',
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Encoding': 'gzip',
@@ -1795,9 +1799,9 @@ class DuanjuCoreBridge {
     return [];
   }
 
-  static const String _kHongguoDevIdKey = 'hongguo_unique_dev_id_v2';
-  static const String _kHongguoIidKey = 'hongguo_unique_iid_v2';
-  static const String _kHongguoCdidKey = 'hongguo_unique_cdid_v2';
+  static const String _kHongguoDevIdKey = 'hongguo_unique_dev_id_v3';
+  static const String _kHongguoIidKey = 'hongguo_unique_iid_v3';
+  static const String _kHongguoCdidKey = 'hongguo_unique_cdid_v3';
   static const Set<String> _kHongguoBlacklist = {'3748291048294829104', '0'};
 
   static String _hongguoPersistentDevId = '';
@@ -1859,104 +1863,195 @@ class DuanjuCoreBridge {
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
-  /// 对齐 1736608552/hongguo-tv single-registered-profile.js：跨平台直连官方 log.snssdk.com 注册真实非 0 设备身份
+  static const String _kRegKdfSaltHex =
+      '4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58';
+  static const List<int> _kRegMagic = <int>[0x74, 0x63, 0x05, 0x10, 0x00, 0x00];
+  static const String _kUpstreamRegisterPath =
+      '/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1';
+  static const List<String> _kUpstreamRegisterHosts = <String>[
+    'https://log5-applog-lf.fqnovel.com',
+    'https://log5-applog-lq.fqnovel.com',
+  ];
+
+  /// ttEncrypt：MAGIC || rnd[32] || AES-128-CBC(SHA512(SHA512(rnd)+KDF_SALT)[0:32],
+  /// PKCS7(SHA512(data) || data))。对齐 Kotlin `DeviceRegister.ttEncrypt`。
+  static Uint8List _ttEncrypt(Uint8List data) {
+    final math.Random rndGen = math.Random.secure();
+    final Uint8List rnd = Uint8List.fromList(
+      List<int>.generate(32, (_) => rndGen.nextInt(256)),
+    );
+    final List<int> inner = sha512.convert(rnd).bytes;
+    final List<int> derived = sha512.convert(<int>[
+      ...inner,
+      ...hgbytes.hexBytes(_kRegKdfSaltHex),
+    ]).bytes;
+    final List<int> body = <int>[...sha512.convert(data).bytes, ...data];
+    final int padding = 16 - (body.length % 16);
+    final Uint8List padded = Uint8List(body.length + padding);
+    padded.setRange(0, body.length, body);
+    padded.fillRange(body.length, padded.length, padding);
+    final Uint8List encrypted = hgaes.aesCbcEncrypt(
+      Uint8List.fromList(derived.sublist(0, 16)),
+      Uint8List.fromList(derived.sublist(16, 32)),
+      padded,
+    );
+    return Uint8List.fromList(<int>[..._kRegMagic, ...rnd, ...encrypted]);
+  }
+
+  static String _hexUpper(List<int> bytes) => bytes
+      .map((b) => (b & 0xff).toRadixString(16).padLeft(2, '0'))
+      .join()
+      .toUpperCase();
+
+  /// 上游匿名播放设备注册（对齐 Kotlin `DeviceRegister.upstreamRegister` /
+  /// 1736608552/hongguo-android-cast `UpstreamDeviceRegister`）：
+  /// 红果 7.3.9.32 画像 + 固定 sig_hash + ttEncrypt(gzip(json))，明文
+  /// `Content-Type: application/octet-stream`（不能带 `;tt-data=a`），直连
+  /// log5-applog-lf / lq。旧 73532 明文注册出的身份会落进「空包池」，
+  /// v5 realDevice 取流固定回 HTTP 200 + 空 body。
   static Future<(String, String)?> _registerHongguoDeviceViaHttp() async {
     try {
-      final stamp = DateTime.now().millisecondsSinceEpoch;
-      final reqId = _randomUuidV4();
-      final cdid = _randomUuidV4();
-      final clientudid = _randomUuidV4();
-      final openudid = cdid.replaceAll('-', '').substring(0, 16);
-      final q = <String, String>{
-        '_rticket': '$stamp',
-        'ac': 'wifi',
-        'aid': '8662',
-        'app_name': 'novelread',
+      final int now = DateTime.now().millisecondsSinceEpoch;
+      final String cdid = await _getHongguoCdid();
+      final String openudid = _randomUuidV4().replaceAll('-', '').substring(0, 16);
+      final String clientudid = _randomUuidV4();
+      final Map<String, dynamic> header = <String, dynamic>{
+        'display_name': '红果免费短剧',
+        'update_version_code': 73932,
+        'manifest_version_code': 73932,
+        'app_version_minor': '7.3.9.32',
+        'aid': 8662,
         'channel': 'update_64',
+        'package': 'com.phoenix.read',
+        'app_version': '7.3.9.32',
+        'version_code': 73932,
+        'sdk_version': '3.7.0-rc.34-fanqie-xiaoshuo',
+        'sdk_target_version': 29,
+        'git_hash': '3a88f4e',
+        'os': 'Android',
+        'os_version': '16',
+        'os_api': 36,
+        'device_model': '25053RT47C',
         'device_brand': 'Redmi',
-        'device_platform': 'android',
-        'device_type': '23049RAD8C',
-        'dpi': '440',
+        'device_manufacturer': 'Redmi',
+        'cpu_abi': 'arm64-v8a',
+        'release_build': 'b5e187f',
+        'density_dpi': 520,
+        'display_density': 'mdpi',
+        'resolution': '1280x2772',
         'language': 'zh',
-        'manifest_version_code': '73532',
-        'os': 'android',
-        'os_api': '34',
-        'os_version': '14',
-        'req_id': reqId,
-        'resolution': '1080*2400',
-        'ssmix': 'a',
-        'update_version_code': '73532',
-        'version_code': '73532',
-        'version_name': '7.3.5.32',
+        'timezone': 8,
+        'access': 'wifi',
+        'not_request_sender': 0,
+        'carrier': 'CHINA MOBILE',
+        'mcc_mnc': '46000',
+        'rom': 'eng.root.20231116.160340',
+        'rom_version': 'W528JS release-keys',
+        'cdid': cdid,
+        'sig_hash': '56a962410c494bbaf0b58dba20cae56f',
+        'openudid': openudid,
+        'clientudid': clientudid,
+        'ipv6_list': <dynamic>[],
+        'region': 'CN',
+        'tz_name': 'Asia/Shanghai',
+        'tz_offset': 28800,
+        'sim_region': 'cn',
+        'sim_serial_number': <dynamic>[],
+        'oaid_may_support': false,
+        'req_id': _randomUuidV4(),
+        'device_platform': 'android',
+        'custom': <String, dynamic>{
+          'account_region_src': 'fallback',
+          'account_region': 'cn',
+          'host_bit': 64,
+          'dragon_device_type': 'phone',
+        },
+        'pre_installed_channel': '',
+        'apk_first_install_time': now,
+        'is_system_app': 0,
+        'sdk_flavor': 'china',
+        'guest_mode': 0,
       };
-      final sortedKeys = q.keys.toList()..sort();
-      final qs = sortedKeys
-          .map((k) => '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(q[k]!).replaceAll('*', '%2A')}')
-          .join('&');
-      final body = jsonEncode({
+      final Map<String, dynamic> payload = <String, dynamic>{
         'magic_tag': 'ss_app_log',
-        'header': {
-          'display_name': '红果免费短剧',
-          'aid': 8662,
-          'app_version': '7.3.5.32',
-          'version_code': 73532,
-          'manifest_version_code': 73532,
-          'update_version_code': 73532,
-          'channel': 'update_64',
-          'package': 'com.phoenix.read',
-          'app_language': 'zh',
-          'os': 'Android',
-          'os_version': '14',
-          'os_api': 34,
-          'device_model': '23049RAD8C',
-          'device_brand': 'Redmi',
-          'device_manufacturer': 'Xiaomi',
-          'cpu_abi': 'arm64-v8a',
-          'density_dpi': 440,
-          'display_density': 'xxhdpi',
-          'resolution': '2400x1080',
-          'language': 'zh',
-          'timezone': 8,
-          'access': 'wifi',
-          'openudid': openudid,
-          'clientudid': clientudid,
-          'cdid': cdid,
-          'region': 'CN',
-          'tz_name': 'Asia/Shanghai',
-          'tz_offset': 28800,
-          'sim_region': 'cn',
-          'device_platform': 'android',
-          'not_request_sender': 0,
-          'is_system_app': 0,
-          'sdk_flavor': 'china',
-          'rom': 'MIUI-V14.0.23.0.TMACNXM',
-          'rom_version': 'UKQ1.230804.001',
-        },
-        '_gen_time': stamp,
-      });
-      final resp = await http.post(
-        Uri.parse('https://log.snssdk.com/service/2/device_register/?$qs'),
-        headers: {
-          'User-Agent': 'com.phoenix.read/73532 (Linux; U; Android 14; zh_CN; 23049RAD8C; Build/UKQ1.230804.001; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
-          'Accept': 'application/json',
-          'Content-Type': 'application/json; charset=utf-8',
-        },
-        body: utf8.encode(body),
-      ).timeout(const Duration(seconds: 6));
-      if (resp.statusCode == 200 && resp.body.isNotEmpty) {
-        final safeBody = resp.body.replaceAllMapped(
-          RegExp(r'("(?:device_id|install_id)"\s*:\s*)(\d{16,})'),
-          (m) => '${m.group(1)}"${m.group(2)}"',
-        );
-        final parsed = jsonDecode(safeBody);
-        if (parsed is Map) {
-          final d = (parsed['device_id_str'] ?? parsed['device_id'] ?? '').toString().trim();
-          final i = (parsed['install_id_str'] ?? parsed['install_id'] ?? '').toString().trim();
-          if (d.isNotEmpty && d != '0' && i.isNotEmpty && i != '0') {
-            _hongguoPersistentCookie = 'install_id=$i; store-region=cn; store-region-src=did';
-            return (d, i);
+        'header': header,
+        '_gen_time': now,
+      };
+      final Uint8List compressed =
+          Uint8List.fromList(gzip.encode(utf8.encode(jsonEncode(payload))));
+      final Uint8List body = _ttEncrypt(compressed);
+      final Map<String, String> headers = <String, String>{
+        'User-Agent': hgc.kUpstreamRegisterUa,
+        'Content-Type': 'application/octet-stream',
+        'log-encode-type': 'gzip',
+        'x-ss-dp': '8662',
+        'x-ss-req-ticket': '$now',
+        'x-vc-bdturing-sdk-version': '4.0.3.cn',
+        'lc': '101',
+        'sdk-version': '2',
+        'passport-sdk-version': '5051452',
+        'x-neptune': '-8|50:51:59:30:40:47:49:39',
+        'x-ss-stub': _hexUpper(md5.convert(body).bytes),
+      };
+      for (final String host in _kUpstreamRegisterHosts) {
+        try {
+          final resp = await http
+              .post(
+                Uri.parse('$host$_kUpstreamRegisterPath'),
+                headers: headers,
+                body: body,
+              )
+              .timeout(const Duration(seconds: 8));
+          if (resp.statusCode != 200) continue;
+          final Uint8List raw = resp.bodyBytes;
+          if (raw.length > 6 &&
+              raw[0] == _kRegMagic[0] &&
+              raw[1] == _kRegMagic[1] &&
+              raw[2] == _kRegMagic[2] &&
+              raw[3] == _kRegMagic[3] &&
+              raw[4] == _kRegMagic[4] &&
+              raw[5] == _kRegMagic[5]) {
+            // ttEncrypt 包裹的响应体需要 libEncryptor 私钥链，Dart 侧跳过换备用域名
+            continue;
           }
-        }
+          final String text = utf8.decode(raw, allowMalformed: true).trim();
+          if (text.isEmpty) continue;
+          final String safeBody = text.replaceAllMapped(
+            RegExp(r'("(?:device_id|install_id)"\s*:\s*)(\d{16,})'),
+            (Match m) => '${m.group(1)}"${m.group(2)}"',
+          );
+          final parsed = jsonDecode(safeBody);
+          if (parsed is! Map) continue;
+          final String d =
+              (parsed['device_id_str'] ?? parsed['device_id'] ?? '').toString().trim();
+          final String i =
+              (parsed['install_id_str'] ?? parsed['install_id'] ?? '').toString().trim();
+          if (d.isEmpty || i.isEmpty || d == '0' || i == '0') continue;
+          final Map<String, String> cookies = <String, String>{};
+          final String setCookie = resp.headers['set-cookie'] ?? '';
+          for (final Match m in RegExp(
+            r'(store-region|store-region-src|install_id|ttreq)=([^;,\s]+)',
+          ).allMatches(setCookie)) {
+            cookies[m.group(1)!] = m.group(2)!;
+          }
+          final List<String> parts = <String>[];
+          for (final String name in const <String>[
+            'store-region',
+            'store-region-src',
+            'install_id',
+            'ttreq',
+          ]) {
+            final String? v = cookies[name];
+            if (v != null && v.isNotEmpty) parts.add('$name=$v');
+          }
+          _hongguoPersistentCookie = parts.isNotEmpty
+              ? parts.join('; ')
+              : 'install_id=$i; store-region=cn; store-region-src=did';
+          if (kDebugMode) {
+            print('[DuanjuBridge] 上游注册成功 host=$host did=$d iid=$i');
+          }
+          return (d, i);
+        } catch (_) {}
       }
     } catch (_) {}
     return null;
@@ -2100,17 +2195,26 @@ class DuanjuCoreBridge {
     resetDeviceSessionStatic();
   }
 
+  /// 空包换号：红果单个身份可服务的取流请求数有限，同一身份第二轮会固定回
+  /// HTTP 200 + 空 body，因此空包时必须换发新身份并重建 V5 签名器（设备指纹
+  /// 随身份变化），不能拿旧身份重试。
+  static Future<void> _rotateHongguoIdentity() async {
+    try {
+      await resetDeviceSessionStatic();
+    } catch (_) {}
+    _invalidateHongguoV5Signer();
+  }
+
   Future<DuanjuPlaybackPlan?> _fetchHongguoAppPlaybackPlan(
     String seriesId,
     String videoId,
     int episode, {
     int quality = 0,
   }) async {
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 3; attempt++) {
       try {
-        if (attempt > 0 && !Platform.isAndroid) {
-          _refreshHongguoDeviceIdentity();
-          _invalidateHongguoV5Signer();
+        if (attempt > 0) {
+          await _rotateHongguoIdentity();
         }
         final (devId, iid) = await _getHongguoDeviceIdentityAsync();
         final cdid = await _getHongguoCdid();
@@ -2147,7 +2251,7 @@ class DuanjuCoreBridge {
               Uri.parse(signed.url),
               headers: {
                 ...signed.headers,
-                'User-Agent': 'com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
+                'User-Agent': hgc.kMobileV5Ua,
                 'Accept': 'application/json',
                 'Content-Type': 'application/json; charset=utf-8',
                 'Content-Encoding': 'gzip',

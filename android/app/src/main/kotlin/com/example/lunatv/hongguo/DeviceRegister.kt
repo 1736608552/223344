@@ -447,6 +447,134 @@ object DeviceRegister {
         return null
     }
 
+    private const val UPSTREAM_REGISTER_UA =
+        "com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
+
+    /**
+     * 上游匿名播放设备注册（对齐 1736608552/hongguo-android-cast UpstreamDeviceRegister）：
+     * 红果 7.3.9.32 画像 + 固定 sig_hash + 明文 Content-Type（不带 ;tt-data=a）直连 log5-applog-lf。
+     * 旧 nativeRegister 的 73532 画像 / tt-data 后缀注册出的身份会落进「空包池」，v5 取流固定回 200 空 body。
+     */
+    fun upstreamRegister(
+        http: OkHttpClient,
+        cdidValue: String = "",
+        openudidValue: String = "",
+        clientudidValue: String = "",
+        now: Long = System.currentTimeMillis(),
+    ): Registered? {
+        val cdid = cdidValue.ifBlank { VendorConstants.cdid.ifBlank { UUID.randomUUID().toString() } }
+        val openudid = openudidValue.ifBlank {
+            VendorConstants.openUdid.ifBlank { UUID.randomUUID().toString().replace("-", "").take(16) }
+        }
+        val clientudid = clientudidValue.ifBlank {
+            VendorConstants.clientUdid.ifBlank { UUID.randomUUID().toString() }
+        }
+        val header = JSONObject().apply {
+            put("display_name", "红果免费短剧")
+            put("update_version_code", 73932)
+            put("manifest_version_code", 73932)
+            put("app_version_minor", "7.3.9.32")
+            put("aid", 8662)
+            put("channel", "update_64")
+            put("package", "com.phoenix.read")
+            put("app_version", "7.3.9.32")
+            put("version_code", 73932)
+            put("sdk_version", "3.7.0-rc.34-fanqie-xiaoshuo")
+            put("sdk_target_version", 29)
+            put("git_hash", "3a88f4e")
+            put("os", "Android")
+            put("os_version", "16")
+            put("os_api", 36)
+            put("device_model", "25053RT47C")
+            put("device_brand", "Redmi")
+            put("device_manufacturer", "Redmi")
+            put("cpu_abi", "arm64-v8a")
+            put("release_build", "b5e187f")
+            put("density_dpi", 520)
+            put("display_density", "mdpi")
+            put("resolution", "1280x2772")
+            put("language", "zh")
+            put("timezone", 8)
+            put("access", "wifi")
+            put("not_request_sender", 0)
+            put("carrier", "CHINA MOBILE")
+            put("mcc_mnc", "46000")
+            put("rom", "eng.root.20231116.160340")
+            put("rom_version", "W528JS release-keys")
+            put("cdid", cdid)
+            put("sig_hash", "56a962410c494bbaf0b58dba20cae56f")
+            put("openudid", openudid)
+            put("clientudid", clientudid)
+            put("ipv6_list", JSONArray())
+            put("region", "CN")
+            put("tz_name", "Asia/Shanghai")
+            put("tz_offset", 28800)
+            put("sim_region", "cn")
+            put("sim_serial_number", JSONArray())
+            put("oaid_may_support", false)
+            put("req_id", UUID.randomUUID().toString())
+            put("device_platform", "android")
+            put("custom", JSONObject().apply {
+                put("account_region_src", "fallback")
+                put("account_region", "cn")
+                put("host_bit", 64)
+                put("dragon_device_type", "phone")
+            })
+            put("pre_installed_channel", "")
+            put("apk_first_install_time", now)
+            put("is_system_app", 0)
+            put("sdk_flavor", "china")
+            put("guest_mode", 0)
+        }
+        val json = JSONObject().apply {
+            put("magic_tag", "ss_app_log")
+            put("header", header)
+            put("_gen_time", now)
+        }
+        val body = ttEncrypt(gzip(json.toString().toByteArray(Charsets.UTF_8)))
+        val headers = linkedMapOf(
+            "User-Agent" to UPSTREAM_REGISTER_UA,
+            "Content-Type" to "application/octet-stream",
+            "log-encode-type" to "gzip",
+            "x-ss-dp" to "8662",
+            "x-ss-req-ticket" to now.toString(),
+            "x-vc-bdturing-sdk-version" to "4.0.3.cn",
+            "lc" to "101",
+            "sdk-version" to "2",
+            "passport-sdk-version" to "5051452",
+            "x-neptune" to "-8|50:51:59:30:40:47:49:39",
+            "x-ss-stub" to digest("MD5", body).hex().uppercase(),
+        )
+        for (host in listOf("https://log5-applog-lf.fqnovel.com", "https://log5-applog-lq.fqnovel.com")) {
+            try {
+                val req = Request.Builder()
+                    .url(host + PATH + QUERY)
+                    .apply { headers.forEach { (k, v) -> header(k, v) } }
+                    .post(body.toRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                val parsed = RequestScope.execute(http.newCall(req)) { resp ->
+                    val raw = resp.body?.bytes() ?: ByteArray(0)
+                    val plain = if (raw.size > 6 && raw.copyOf(6).contentEquals(MAGIC)) ttDecrypt(raw) else raw
+                    val text = plain?.toString(Charsets.UTF_8).orEmpty()
+                    if (resp.isSuccessful && text.isNotBlank()) parse(text, resp.headers("Set-Cookie")) else null
+                }
+                if (parsed != null) {
+                    HongguoDiagnostic.log(
+                        "INFO", "device_register", "UPSTREAM_REGISTER_OK",
+                        "上游注册成功 HOST=$host did=${parsed.deviceId}",
+                    )
+                    return parsed
+                }
+            } catch (e: Exception) {
+                HongguoDiagnostic.log(
+                    "WARN", "device_register", "UPSTREAM_REGISTER_ERR",
+                    "上游注册异常 HOST=$host err=${e.message}",
+                )
+            }
+        }
+        return null
+    }
+
     private fun encodeQuery(map: Map<String, String>): String =
         map.entries.sortedBy { it.key }.joinToString("&") { (k, v) ->
             val ek = URLEncoder.encode(k, "UTF-8").replace("+", "%20").replace("%7E", "~").replace("*", "%2A")

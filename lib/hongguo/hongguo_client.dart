@@ -58,6 +58,32 @@ class HongguoClient {
 
   static const String _host = 'https://api5-normal-sinfonlineb.fqnovel.com';
 
+  /// 2026-12-06 起 `video_detail/v1` 与取流一致用 21 项字段序，且必须走
+  /// realDevice Medusa（f21=369 + medusa-device 派生设备块），否则回 200 空包。
+  static const List<String> _v5Keys = <String>[
+    'aid',
+    'app_name',
+    'version_code',
+    'version_name',
+    'update_version_code',
+    'manifest_version_code',
+    'os',
+    'ssmix',
+    'channel',
+    'device_platform',
+    'device_type',
+    'device_brand',
+    'os_version',
+    'os_api',
+    'ac',
+    'language',
+    'host_abi',
+    'iid',
+    'cdid',
+    'device_id',
+    '_rticket',
+  ];
+
   /// 分集列表（对应官方 `/novel/player/video_detail/v1/`）。
   ///
   /// 旧实现用 `_signHongguo` 打这条接口，只能拿到前 3 集或空包；
@@ -84,10 +110,12 @@ class HongguoClient {
     final List<int> gzipped = gzip.encode(raw);
     final Uint8List body = Uint8List.fromList(gzipped);
 
-    final SignedRequest req = signer.signPlaybackV5(
+    final SignedRequest req = signer.signPlaybackV5Keys(
       '$_host/novel/player/video_detail/v1/',
       values,
       body,
+      _v5Keys,
+      realDevice: true,
     );
 
     final http.Response resp = await _http

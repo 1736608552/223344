@@ -646,6 +646,83 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         return out + le32(((check or 4) xor 0x1000000) or 0x20)
     }
 
+    /**
+     * 真实设备 Medusa 明文（对齐 1736608552/hongguo-android-cast PlaybackSignerV5 realDevice 布局）。
+     *
+     * 只换 f21 / 设备画像的 classic playbackV5Proto 会被服务端静默回 200 空包；v04.10.03 线上
+     * 校验的是这一份带 SHA-256("medusa-device\0"+did) 派生存储/内存/安装时间与计数器的设备块。
+     */
+    private fun playbackV5DeviceProto(
+        values: Map<String, String>,
+        ts: Int,
+        nonce: Int,
+        q: ByteArray,
+        f13: ByteArray,
+    ): ByteArray {
+        val did = values["device_id"] ?: ""
+        val appVersion = values["version_name"] ?: "7.4.5.32"
+        val channel = values["channel"] ?: "update_64"
+        val osVersion = values["os_version"] ?: "16"
+        val deviceType = values["device_type"] ?: "25053RT47C"
+        val deviceBrand = values["device_brand"] ?: "Redmi"
+        val h = digest("SHA-256", ("medusa-device\u0000" + did).toByteArray(Charsets.UTF_8))
+        fun pick(wordIndex: Int, bound: Int): Int =
+            ((h.i32(wordIndex * 4, little = true).toLong() and 0xffffffffL) % bound).toInt()
+        val storageChoices = floatArrayOf(106.83f, 108.57f, 229.36f, 233.91f, 487.62f)
+        val memoryChoices = floatArrayOf(5.37f, 7.42f, 11.18f, 15.07f)
+        val storageGb = storageChoices[pick(0, storageChoices.size)] + pick(1, 400) / 1000f
+        val storageFreeGb = storageGb * (0.25f + pick(5, 500) / 1000f)
+        val memoryGb = memoryChoices[pick(2, memoryChoices.size)] + pick(3, 90) / 1000f
+        val memoryFreeGb = 0.35f + pick(6, 900) / 1000f
+        val anchorMs = maxOf(VendorConstants.MEDUSA_INSTALL_ANCHOR_MS, VendorConstants.processStarted)
+        val installMs = anchorMs - 24L * 60L * 60L * 1000L - pick(4, 20 * 86400).toLong() * 1000L
+        val nonceU = nonce.toLong() and 0xffffffffL
+        val nowMillis = ts.toLong() * 1000L + (nonceU % 1000L)
+        val uptime = maxOf(1L, ts.toLong() - VendorConstants.processStarted / 1000L)
+        val noPerm = -888888L
+        val deviceBlock = proto(
+            f(1, 1L, "sint"), f(3, "8662"), f(4, did), f(5, "!notset!"), f(6, "!noperm!"),
+            f(7, noPerm, "sint"), f(8, noPerm, "sint"), f(9, 2L, "sint"), f(10, noPerm, "sint"),
+            f(11, "!notset!"), f(12, "Asia/Shanghai,8"), f(13, "zh_CN"), f(14, 8L, "sint"),
+            f(16, storageGb, "float"), f(17, storageFreeGb, "float"), f(18, memoryGb, "float"), f(19, memoryFreeGb, "float"),
+            f(20, storageGb * 2f, "float"), f(21, storageFreeGb * 2f, "float"),
+            f(22, osVersion), f(23, 60L, "sint"), f(24, 10L, "sint"),
+            f(25, installMs, "sint"), f(26, VendorConstants.processStarted + 540L, "sint"), f(27, installMs, "sint"),
+            f(28, nowMillis, "sint"), f(29, 1L, "sint"),
+            f(30, deviceType), f(31, deviceBrand),
+            f(32, "!notset!"), f(33, "!notset!"), f(34, "!notset!"),
+            f(35, deviceBrand), f(36, "!notset!"), f(38, 3L, "sint"), f(40, VendorConstants.processStarted, "sint")
+        )
+        val env = proto(
+            f(1, uptime, "sint"), f(6, "v04.10.03.04-bugfix"), f(7, 4321L, "sint"), f(8, channel),
+            f(12, deviceBlock, "raw_bytes"), f(13, ByteArray(0), "raw_bytes"), f(14, appVersion), f(15, 1234L, "sint"),
+            f(18, ts.toLong() + 766353820L, "sint"), f(19, ts.toLong() + 16L, "sint"), f(20, ts.toLong() - 1072050540L, "sint")
+        )
+        val count = VendorConstants.nextMedusaCounter()
+        val counters = proto(f(1, count, "sint"), f(2, 5L, "sint"), f(3, 694367L, "sint"), f(5, 694367L, "sint"))
+        return proto(
+            f(1, VendorConstants.playbackV5Magic, "raw_bytes"),
+            f(2, 5L, "sint"),
+            f(3, nonceU, "sint"),
+            f(4, "8662"),
+            f(5, did),
+            f(6, VendorConstants.mobileV5License),
+            f(7, appVersion),
+            f(8, "v04.10.03-ml-android"),
+            f(9, 0x040a0300L, "sint"),
+            f(10, ByteArray(8), "raw_bytes"),
+            f(12, ts.toLong() and 0xffffffffL, "sint"),
+            f(13, f13, "raw_bytes"),
+            f(14, q.copyOf(6), "raw_bytes"),
+            f(15, counters, "raw_bytes"),
+            f(17, ts.toLong() and 0xffffffffL, "sint"),
+            f(20, "none"),
+            f(21, 369L, "sint"),
+            f(23, env, "raw_bytes"),
+            f(24, VendorConstants.V5_DEVICE_ENV_JSON)
+        )
+    }
+
     private fun playbackV5Proto(
         values: Map<String, String>,
         ts: Int,
@@ -834,9 +911,10 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         n0: Int = rand(),
         n1: Int = rand(),
         n2: Int = rand(),
+        realDevice: Boolean = false,
     ): String {
         val f13 = playbackV5F13(q, m, ts)
-        val message = playbackV5Proto(values, ts, n0, q, f13)
+        val message = if (realDevice) playbackV5DeviceProto(values, ts, n0, q, f13) else playbackV5Proto(values, ts, n0, q, f13)
         val key = sm3(VendorConstants.playbackV5Key + le32(n1) + VendorConstants.playbackV5Key)
         val high = (n1 ushr 16) and 255
         val seed = le32((((high shl 11) or (n1 ushr 24)) xor (high ushr 5) xor high).inv())
@@ -928,6 +1006,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         values: Map<String, String>,
         body: ByteArray,
         orderedKeys: List<String>,
+        realDevice: Boolean = false,
     ): Request {        val stamp = clock()
         val ts = (stamp / 1000).toInt()
         val bodyMd5 = digest("MD5", body)
@@ -948,7 +1027,7 @@ internal class Signer(private val clock: () -> Long = System::currentTimeMillis,
         val headers = linkedMapOf(
             "X-Khronos" to ts.toString(),
             "X-Helios" to playbackV5Helios(ts, rand()),
-            "X-Medusa" to playbackV5Medusa(values, ts, querySm3, bodyMd5, rand(), rand(), rand()),
+            "X-Medusa" to playbackV5Medusa(values, ts, querySm3, bodyMd5, rand(), rand(), rand(), realDevice = realDevice),
             "X-SS-STUB" to bodyMd5.hex().uppercase(),
         )
         return Request("$base?$query", headers, body)

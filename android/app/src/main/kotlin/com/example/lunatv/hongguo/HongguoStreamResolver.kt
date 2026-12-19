@@ -289,7 +289,8 @@ object HongguoStreamResolver {
             "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/",
             values,
             body,
-            videoDetailKeys
+            videoDetailKeys,
+            realDevice = true
         )
         return signed to body
     }
@@ -745,12 +746,19 @@ object HongguoStreamResolver {
                 "app_name" to "novelread",
                 "version_code" to VendorConstants.mobileV5VersionCode,
                 "version_name" to VendorConstants.mobileV5VersionName,
+                "update_version_code" to VendorConstants.mobileV5VersionCode,
                 "manifest_version_code" to VendorConstants.mobileV5VersionCode,
+                "os" to "android",
+                "ssmix" to "a",
                 "channel" to VendorConstants.mobileV5Channel,
                 "device_platform" to "android",
                 "device_type" to VendorConstants.mobileV5DeviceType,
+                "device_brand" to "Redmi",
                 "os_version" to VendorConstants.mobileV5OsVersion,
-                "update_version_code" to VendorConstants.mobileV5VersionCode,
+                "os_api" to "36",
+                "ac" to "wifi",
+                "language" to "zh",
+                "host_abi" to "arm64-v8a",
                 "iid" to installId,
                 "cdid" to cdid,
                 "device_id" to deviceId,
@@ -759,7 +767,7 @@ object HongguoStreamResolver {
             var sawEmpty200 = false
             for (endpoint in listOf(ep, VendorConstants.ALTERNATE_V5_ENDPOINT).distinct()) {
                 try {
-                    val signed = signer.signPlaybackV5(endpoint, v5Params, gzipPayload)
+                    val signed = signer.signPlaybackV5Keys(endpoint, v5Params, gzipPayload, videoDetailKeys, realDevice = true)
                     val reqBuilder = Request.Builder()
                         .url(signed.url)
                         .post(gzipPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -767,9 +775,11 @@ object HongguoStreamResolver {
                         reqBuilder.header(k, v)
                     }
                     reqBuilder.header("User-Agent", VendorConstants.mobileV5Ua)
-                    reqBuilder.header("Accept", "application/json")
+                    reqBuilder.header("Accept", "application/json; charset=utf-8,application/x-protobuf")
                     reqBuilder.header("Content-Type", "application/json; charset=utf-8")
                     reqBuilder.header("Content-Encoding", "gzip")
+                    reqBuilder.header("x-xs-from-web", "0")
+                    reqBuilder.header("Accept-Language", "zh-CN,zh;q=0.9")
 
                     val resp = client.newCall(reqBuilder.build()).execute()
                     val statusCode = resp.code
@@ -1627,9 +1637,9 @@ object HongguoStreamResolver {
         // 因此旧顺序下画质切换的 multiMap 里永远只有一档，1080P 实际拿不到。
         // multi_video_model 已从序列中移除：POST 与 GET(tab) 两种形态实测都固定返回 200 空包。
         val allProviders = listOf(
+            PROVIDER_MOBILE_V5,
             PROVIDER_VIDEO_TAB,
             PROVIDER_SINGLE_VIDEO_MODEL,
-            PROVIDER_MOBILE_V5,
             PROVIDER_SINGLE_REGISTERED,
         )
         val preferred = getPreferredProvider(seriesId)
@@ -1703,7 +1713,7 @@ object HongguoStreamResolver {
         val oldDevId = identity.values["device_id"] ?: ""
         val rotated = PlaybackDeviceSession.shared.rotate(client, failedDeviceId = oldDevId)
         if (rotated.values["device_id"] != oldDevId) {
-            for (provider in listOf(PROVIDER_VIDEO_TAB, PROVIDER_SINGLE_VIDEO_MODEL, PROVIDER_MOBILE_V5, PROVIDER_SINGLE_REGISTERED)) {
+            for (provider in listOf(PROVIDER_MOBILE_V5, PROVIDER_VIDEO_TAB, PROVIDER_SINGLE_VIDEO_MODEL, PROVIDER_SINGLE_REGISTERED)) {
                 val result = tryExecuteProvider(provider, rotated)
                 if (result != null) {
                     recordSourceSuccess(seriesId, provider)

@@ -13,6 +13,8 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto show sha256;
+
 import 'aes.dart' as stdAes;
 import 'aes_v3.dart';
 import 'bytes.dart';
@@ -901,6 +903,136 @@ class HongguoSigner {
     return concat(<List<int>>[out, le32(((check | 4) ^ 0x1000000) | 0x20)]);
   }
 
+  /// 真实设备 Medusa 明文（对齐 Kotlin `Signer.playbackV5DeviceProto` /
+  /// 1736608552/hongguo-android-cast `PlaybackSignerV5` realDevice 布局）。
+  ///
+  /// 服务端 2026-12 起验的是这份带 `SHA-256("medusa-device\0" + did)` 派生
+  /// 存储/内存/安装时间与计数器的设备块；只改 classic 明文的 f21/画像会被
+  /// 静默回 HTTP 200 + 空包。
+  Uint8List _playbackV5DeviceProto(
+    Map<String, String> values,
+    int ts,
+    int nonce,
+    Uint8List q,
+    Uint8List f13,
+  ) {
+    final String did = values['device_id'] ?? '';
+    final String appVersion = values['version_name'] ?? '7.4.5.32';
+    final String channel = values['channel'] ?? 'update_64';
+    final String osVersion = values['os_version'] ?? '16';
+    final String deviceType = values['device_type'] ?? '25053RT47C';
+    final String deviceBrand = values['device_brand'] ?? 'Redmi';
+    final Uint8List h = Uint8List.fromList(
+      crypto.sha256.convert(utf8.encode('medusa-device\u0000$did')).bytes,
+    );
+    int pick(int wordIndex, int bound) =>
+        (readI32le(h, wordIndex * 4) & 0xffffffff) % bound;
+    const List<double> storageChoices = <double>[
+      106.83,
+      108.57,
+      229.36,
+      233.91,
+      487.62,
+    ];
+    const List<double> memoryChoices = <double>[5.37, 7.42, 11.18, 15.07];
+    final double storageGb =
+        storageChoices[pick(0, storageChoices.length)] + pick(1, 400) / 1000.0;
+    final double storageFreeGb = storageGb * (0.25 + pick(5, 500) / 1000.0);
+    final double memoryGb =
+        memoryChoices[pick(2, memoryChoices.length)] + pick(3, 90) / 1000.0;
+    final double memoryFreeGb = 0.35 + pick(6, 900) / 1000.0;
+    final int anchorMs = max(kMedusaInstallAnchorMs, identity.processStarted);
+    final int installMs =
+        anchorMs - 24 * 60 * 60 * 1000 - pick(4, 20 * 86400) * 1000;
+    final int nonceU = nonce & 0xffffffff;
+    final int nowMillis = ts * 1000 + (nonceU % 1000);
+    final int uptime = max(1, ts - identity.processStarted ~/ 1000);
+    const int noPerm = -888888;
+
+    final Uint8List deviceBlock = _proto(<_Field>[
+      _f(1, 1, 'sint'),
+      _f(3, '8662'),
+      _f(4, did),
+      _f(5, '!notset!'),
+      _f(6, '!noperm!'),
+      _f(7, noPerm, 'sint'),
+      _f(8, noPerm, 'sint'),
+      _f(9, 2, 'sint'),
+      _f(10, noPerm, 'sint'),
+      _f(11, '!notset!'),
+      _f(12, 'Asia/Shanghai,8'),
+      _f(13, 'zh_CN'),
+      _f(14, 8, 'sint'),
+      _f(16, storageGb, 'float'),
+      _f(17, storageFreeGb, 'float'),
+      _f(18, memoryGb, 'float'),
+      _f(19, memoryFreeGb, 'float'),
+      _f(20, storageGb * 2, 'float'),
+      _f(21, storageFreeGb * 2, 'float'),
+      _f(22, osVersion),
+      _f(23, 60, 'sint'),
+      _f(24, 10, 'sint'),
+      _f(25, installMs, 'sint'),
+      _f(26, identity.processStarted + 540, 'sint'),
+      _f(27, installMs, 'sint'),
+      _f(28, nowMillis, 'sint'),
+      _f(29, 1, 'sint'),
+      _f(30, deviceType),
+      _f(31, deviceBrand),
+      _f(32, '!notset!'),
+      _f(33, '!notset!'),
+      _f(34, '!notset!'),
+      _f(35, deviceBrand),
+      _f(36, '!notset!'),
+      _f(38, 3, 'sint'),
+      _f(40, identity.processStarted, 'sint'),
+    ]);
+
+    final Uint8List env = _proto(<_Field>[
+      _f(1, uptime, 'sint'),
+      _f(6, 'v04.10.03.04-bugfix'),
+      _f(7, 4321, 'sint'),
+      _f(8, channel),
+      _f(12, deviceBlock, 'raw_bytes'),
+      _f(13, Uint8List(0), 'raw_bytes'),
+      _f(14, appVersion),
+      _f(15, 1234, 'sint'),
+      _f(18, ts + 766353820, 'sint'),
+      _f(19, ts + 16, 'sint'),
+      _f(20, ts - 1072050540, 'sint'),
+    ]);
+
+    final int count = nextMedusaCounter();
+    final Uint8List counters = _proto(<_Field>[
+      _f(1, count, 'sint'),
+      _f(2, 5, 'sint'),
+      _f(3, 694367, 'sint'),
+      _f(5, 694367, 'sint'),
+    ]);
+
+    return _proto(<_Field>[
+      _f(1, playbackV5Magic, 'raw_bytes'),
+      _f(2, 5, 'sint'),
+      _f(3, nonceU, 'sint'),
+      _f(4, '8662'),
+      _f(5, did),
+      _f(6, kMobileV5License),
+      _f(7, appVersion),
+      _f(8, 'v04.10.03-ml-android'),
+      _f(9, 0x040a0300, 'sint'),
+      _f(10, Uint8List(8), 'raw_bytes'),
+      _f(12, ts & m32, 'sint'),
+      _f(13, f13, 'raw_bytes'),
+      _f(14, q.sublist(0, 6), 'raw_bytes'),
+      _f(15, counters, 'raw_bytes'),
+      _f(17, ts & m32, 'sint'),
+      _f(20, 'none'),
+      _f(21, 369, 'sint'),
+      _f(23, env, 'raw_bytes'),
+      _f(24, kV5DeviceEnvJson),
+    ]);
+  }
+
   Uint8List _playbackV5Proto(
     Map<String, String> values,
     int ts,
@@ -1113,13 +1245,16 @@ class HongguoSigner {
     int? n0,
     int? n1,
     int? n2,
+    bool realDevice = false,
   }) {
     final int a0 = n0 ?? _rand();
     final int a1 = n1 ?? _rand();
     final int a2 = n2 ?? _rand();
 
     final Uint8List f13 = playbackV5F13(q, m, ts);
-    final Uint8List message = _playbackV5Proto(values, ts, a0, q, f13);
+    final Uint8List message = realDevice
+        ? _playbackV5DeviceProto(values, ts, a0, q, f13)
+        : _playbackV5Proto(values, ts, a0, q, f13);
 
     final Uint8List key = sm3(concat(<List<int>>[
       playbackV5Key,
@@ -1271,8 +1406,9 @@ class HongguoSigner {
     String base,
     Map<String, String> values,
     Uint8List body,
-    List<String> orderedKeys,
-  ) {
+    List<String> orderedKeys, {
+    bool realDevice = false,
+  }) {
     final int stamp = _clock();
     final int ts = stamp ~/ 1000;
     final Uint8List bodyMd5 = md5(body);
@@ -1295,7 +1431,8 @@ class HongguoSigner {
     final Map<String, String> headers = <String, String>{
       'X-Khronos': '$ts',
       'X-Helios': playbackV5Helios(ts),
-      'X-Medusa': playbackV5Medusa(values, ts, querySm3, bodyMd5),
+      'X-Medusa':
+          playbackV5Medusa(values, ts, querySm3, bodyMd5, realDevice: realDevice),
       'X-SS-STUB': hexUpper(bodyMd5),
     };
     return SignedRequest('$base?$query', headers, body);

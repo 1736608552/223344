@@ -75,7 +75,7 @@ class PlaybackDeviceSession {
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastRefreshAtMs < REFRESH_COOLDOWN_MS && previous != null) {
+        if (failedDeviceId.isBlank() && now - lastRefreshAtMs < REFRESH_COOLDOWN_MS && previous != null) {
             ready = previous
             return previous
         }
@@ -122,10 +122,21 @@ class PlaybackDeviceSession {
         var registeredDevice: DeviceRegister.Registered? = null
         var isOfficial = false
 
-        // 1. 首选：官方原生加密注册（tt-data 体 + X-Gorgon/X-Argus，支持多注册域名轮询）
-        DeviceRegister.nativeRegister(http, cdid, openudid, clientudid)?.let {
+        // 0. 首选：上游 7.3.9.32 匿名播放注册（log5-applog-lf，明文 Content-Type、固定 sig_hash）。
+        //    只有这条池子里的身份能过 v5 realDevice（f21=369）校验；旧 nativeRegister 的 73532
+        //    画像 + ;tt-data=a 后缀注册出的身份会被固定回 200 空 body。
+        DeviceRegister.upstreamRegister(http, cdid, openudid, clientudid)?.let {
             registeredDevice = it
             isOfficial = true
+        }
+
+        // 1. 次选：官方原生加密注册（tt-data 体 + X-Gorgon/X-Argus）
+        //    仅在上游注册失败时才走；一旦上游成功就必须停手，否则会被 73532 画像的身份覆盖回空包池。
+        if (registeredDevice == null) {
+            DeviceRegister.nativeRegister(http, cdid, openudid, clientudid)?.let {
+                registeredDevice = it
+                isOfficial = true
+            }
         }
 
         // 2. 备用：明文 JSON 注册（传入同一组 cdid/openudid/clientudid 确保身份配对）

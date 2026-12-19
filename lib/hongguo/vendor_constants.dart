@@ -20,9 +20,19 @@ const String kAppUa =
     'Build/UKQ1.230804.001)';
 
 /// Mobile V5 播放链路 UA（74532 / 7.4.5.32）。
+///
+/// 2026-12 起必须与 realDevice Medusa（f21=369）配套：Redmi 25053RT47C / Android 16 /
+/// Cronet 74532。旧 PGT-AN10 + Android 12 + tt-ok 的 UA 只配 classic 312 信封，
+/// 与 realDevice 设备块混搭会被服务端回 HTTP 200 + 空 body。
 const String kMobileV5Ua =
-    'com.phoenix.read/74532 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; '
-    'Build/V417IR;tt-ok/3.12.13.20)';
+    'com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; '
+    'Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 '
+    'QuicVersion:21ac1950 2025-11-18)';
+
+/// 上游匿名播放设备注册（7.3.9.32 画像）专用 UA，与 Kotlin `UPSTREAM_REGISTER_UA` 一致。
+const String kUpstreamRegisterUa =
+    'com.phoenix.read/72232 (Linux; U; Android 16; zh_CN; 25053RT47C; '
+    'Build/BP2A.250605.031.A3)';
 
 /// video_tab 恢复通道专用 UA（Android 16 / 25053RT47C）。
 const String kMobileV5RecoveryUa =
@@ -31,20 +41,42 @@ const String kMobileV5RecoveryUa =
     'QuicVersion:c67e9834 2025-09-08)';
 
 const String kMobileV5Endpoint =
-    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
-const String kAlternateV5Endpoint =
     'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1';
+const String kAlternateV5Endpoint =
+    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
+
+/// video_detail 端点（分集列表）。
+const String kMobileV5DetailEndpoint =
+    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
 
 // 版本坐标：红果 2026-12-02 起只认 74532 / 7.4.5.32 / f21=369，
 // 旧 74332 会被回 HTTP 200 + 空包。
 const String kMobileV5VersionCode = '74532';
 const String kMobileV5VersionName = '7.4.5.32';
-const String kMobileV5Channel = 'vivo_8662_64';
-const String kMobileV5DeviceType = 'PGT-AN10';
-const String kMobileV5OsVersion = '12';
+const String kMobileV5Channel = 'update_64';
+const String kMobileV5DeviceType = '25053RT47C';
+const String kMobileV5OsVersion = '16';
 const String kMobileV5License = '646637794';
 const int kMobileV5Branch = 12;
 const int kMobileV5DeviceLevel = 1;
+
+/// realDevice Medusa env 里固定的设备环境 JSON（对齐 hongguo-android-cast
+/// `PlaybackSignerV5.DEVICE_ENV_JSON`）。
+const String kV5DeviceEnvJson =
+    '{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,"sts":27,'
+    '"kd":0,"fkd":1963693275,"pd":1442983616,'
+    '"lp":"2|520830913092|521433182354|2078052786776|1081701896",'
+    '"fl":"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138",'
+    '"dyn":"","do":0,"tk":true}';
+
+/// realDevice Medusa 安装时间锚点（毫秒），与 Kotlin `MEDUSA_INSTALL_ANCHOR_MS` 一致。
+const int kMedusaInstallAnchorMs = 1795440816000;
+
+final Random _counterRng = Random();
+int _medusaCounter = 20 + _counterRng.nextInt(100);
+
+/// 进程级 Medusa 计数器（f15 的 field1），每次签名自增。
+int nextMedusaCounter() => ++_medusaCounter;
 
 const String _magicHex = '2d4b4fca49750d433fb5ae2c226dcc56';
 const String _v5KeyHex = 'b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d';
@@ -187,14 +219,14 @@ class DeviceIdentity {
         'device_platform': 'android',
         'os': 'android',
         'ssmix': 'a',
-        'device_type': '23049RAD8C',
+        'device_type': '25053RT47C',
         'device_brand': 'Redmi',
         'language': 'zh',
-        'os_api': '34',
-        'os_version': '14',
+        'os_api': '36',
+        'os_version': '16',
         'manifest_version_code': kMobileV5VersionCode,
-        'resolution': '1080*2400',
-        'dpi': '440',
+        'resolution': '1280*2772',
+        'dpi': '520',
         'update_version_code': kMobileV5VersionCode,
         'host_abi': 'arm64-v8a',
         'dragon_device_type': 'phone',
