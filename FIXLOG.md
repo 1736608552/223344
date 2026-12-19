@@ -1,5 +1,18 @@
 # LunaTV-Mobile 修复日记
 
+## v2.9.52 (2026-12-19)
+
+### 修复：红果短剧只剩 3 集 / 取流 `video_detail 空响应` 与各端 `HTTP 200 空 body`
+
+- **根因（对照 1736608552/hongguo-android-cast 实现并逐项实测确认）**：
+  1. **Medusa 明文布局过期**：服务端 2026-12 起校验的是 realDevice 设备块（`SHA-256("medusa-device\0"+did)` 派生存储/内存/安装时间、计数器 f15、`VENDOR_ENV_JSON`、f21=369、74532 + `update_64` + `25053RT47C` + Android 16 Cronet UA），只改 classic 明文 f21/画像仍会被静默回 `HTTP 200 + 空 body`（表现为 `VIDEO_DETAIL_EMPTY`、总集数=3）。
+  2. **身份池不对**：旧 `nativeRegister`（73532 画像、`;tt-data=a` 后缀）注册出的身份过不了 realDevice 校验，取流固定空包；必须走上游 7.3.9.32 匿名注册（`log5-applog-lf`、固定 `sig_hash`、`ttEncrypt(gzip(json))`、明文 `Content-Type: application/octet-stream`）拿新身份。
+  3. **单身份请求额度有限**：同一身份第二轮 player/preload 全 200 空包，必须空包时换号并重建签名器；旧 `PlaybackDeviceSession.rotate` 的 12s 冷却会拦住显式换号，且 `register()` 里 `nativeRegister` 无条件覆盖了上游注册结果。
+- **修复**：
+  - **TV/车机（`tv/.../hongguo/`）与手机端 Kotlin（`android/.../hongguo/`）**：`Signer` 新增 `playbackV5DeviceProto`（realDevice 布局）并透传 `realDevice`；`VendorConstants` 换新 UA/画像/env JSON/计数器/anchor，身份池版本 `upstream_v5` 强制旧身份重注册；`DeviceRegister` 新增 `upstreamRegister`；`PlaybackDeviceSession` 以上游注册为首选并修复覆盖与换号冷却；`HongguoStreamResolver` 两条链路改 `realDevice=true`、取流 query 改 21 字段序、`mobile_v5` 恢复为首选 provider。
+  - **Dart（PC / Windows / macOS / Linux / iOS）**：`lib/hongguo/signer.dart` 同步 realDevice 布局；`vendor_constants.dart` 换新画像并补齐 env/计数器；`hongguo_v5_signer.dart` 改 21 字段序 + `realDevice: true`；`duanju_core_bridge.dart` 新增纯 Dart ttEncrypt 上游注册 + 身份池 v3 + 空包换号重签；`hongguo_client.dart` 改用 realDevice 签名。
+- **验证**：Node + Dart 双 harness 实测 `video_detail/v1` 返回 1000 集（第 465 集 vid `7708421696729910334`）、`multi_video_model/player/v1` 返回 5 档（360P~1080P，`bytevc1`）；`verify` 三 job 全绿（Dart analyze + TV Kotlin + Android Kotlin）。
+
 ## v2.9.51 (2026-12-17)
 
 ### 修复：`MobileDohDns.fallbackDns` Kotlin 语法在 Android 端编译报错，并补齐 `verify.yml` 手机端 Kotlin 编译门禁
